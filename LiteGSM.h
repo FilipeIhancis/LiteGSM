@@ -70,7 +70,7 @@ struct LiteGSMConfig
   uint8_t     pubTimeoutS = 30;         // Timeout esperando PUBACK (QoS 1)
   uint8_t     opTimeoutS  = 30;         // AT+CMQTTCFG="optimeout" (20..120s)
   bool        cleanSession = false;     // false recomendado para QoS 1 com Client ID fixo
-  bool        useTls      = false;      // true = MQTTS nativo (porta 8883)
+  bool        useTls      = false;      // true = MQTTS nativo (porta 8883) , usa-se espencrypt
   uint8_t     sslCtxIndex = 0;
 
   // Fragmentação de aplicação (publishSmart)

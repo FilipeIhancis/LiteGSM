@@ -30,11 +30,11 @@ void alimentarWdt() {
 void configGSM()
 {
     LiteGSMConfig cfg;
-    
-    cfg.pwrKeyPin     = -1;                     // PWRKEY aterrado, usa AT+CRESET
+
+    //cfg.pwrKeyPin     = -1;                     // PWRKEY aterrado, usa AT+CRESET
     cfg.dtrPin        = MODEM_SLEEP;            // GPIO sleep do modem
-    cfg.dtrSleepLevel = LOW;                    // nível lógico TTL para sleep do modem
-    cfg.dtrWakeLevel  = HIGH;                   // nivel logico TTL para wake do modem
+    //cfg.dtrSleepLevel = LOW;                    // nível lógico TTL para sleep do modem
+    //cfg.dtrWakeLevel  = HIGH;                   // nivel logico TTL para wake do modem
     cfg.apn           = "timbrasil.br";
     cfg.gprsUser      = "tim";
     cfg.gprsPass      = "tim";

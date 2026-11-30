@@ -93,7 +93,7 @@ String LiteGSM::sendATQuery(const char* cmd, uint32_t timeoutMs)
 void LiteGSM::pulsePowerKey()
 {
     if (_cfg.pwrKeyPin < 0) {
-        logf("[LiteGSM] PWRKEY desabilitado (aterrado). Executando AT+CRESET.\n");
+        logf("[LiteGSM] PWRKEY desabilitado. Executando AT+CRESET.\n");
         softResetModem();
         return;
     }
@@ -204,7 +204,7 @@ bool LiteGSM::begin()
 bool LiteGSM::configureSafeTcpParams()
 {
     // CIPSENDMODE=0 na tinygsm
-    // forçar CIPSENDMODE=1 (aguarda TCP ACK real do peer) + TCP Keep-Alive
+    // forçar CIPSENDMODE=1 (aguarda TCP ACK real do peer) e TCP Keep-Alive
     bool okMode = sendATExpect("+CIPSENDMODE=1", "OK", 2000);
     sendATExpect("+CIPTIMEOUT=75000,15000,20000", "OK", 2000);
 
@@ -646,89 +646,94 @@ bool LiteGSM::publishQoS1(const char* topic, const String& payload, bool retain)
 
 bool LiteGSM::publishQoS1(const char* topic, const char* payload, size_t len, bool retain)
 {
-  _diag.topicPromptOk   = false;
-  _diag.payloadPromptOk = false;
+    _diag.topicPromptOk   = false;
+    _diag.payloadPromptOk = false;
 
-  if (!topic || !payload || len == 0 || len > 10240) {
-    _diag.lastStatus = LiteGSMStatus::ERR_PAYLOAD_TOO_LARGE;
-    logf("[LiteGSM] [PUB] Abortado: tamanho invalido (%u B | max 10240 B)\n", (unsigned)len);
-    return false;
-  }
-
-  // 1. Barreira anti-falso-positivo
-  LiteGSMStatus st = preFlightCheck(true, false);
-  if (st != LiteGSMStatus::OK) {
-    logf("[LiteGSM] [PUB] Abortado no Pre-Flight -> %s\n", statusToString(st));
-    _failCount++;
-    return false;
-  }
-
-  char cmd[64];
-
-  // 2. Define Tópico (audita prompt '>')
-  size_t topicLen = strlen(topic);
-  snprintf(cmd, sizeof(cmd), "+CMQTTTOPIC=%u,%u", MQTT_IDX, (unsigned)topicLen);
-  if (!sendATExpect(cmd, ">", 3000)) {
-    _diag.lastStatus = LiteGSMStatus::ERR_MQTT_TOPIC_REJECTED;
-    logf("[LiteGSM] [PUB] Modem REJEITOU prompt '>' em CMQTTTOPIC.\n");
-    _failCount++;
-    return false;
-  }
-  _diag.topicPromptOk = true;
-  _serialAT.write((const uint8_t*)topic, topicLen);
-  if (_modem.waitResponse(3000) != 1) {
-    _diag.lastStatus = LiteGSMStatus::ERR_MQTT_TOPIC_REJECTED;
-    logf("[LiteGSM] [PUB] Erro ao confirmar bytes do topico.\n");
-    _failCount++;
-    return false;
-  }
-
-  // 3. Define Payload (audita prompt '>')
-  snprintf(cmd, sizeof(cmd), "+CMQTTPAYLOAD=%u,%u", MQTT_IDX, (unsigned)len);
-  if (!sendATExpect(cmd, ">", 3000)) {
-    _diag.lastStatus = LiteGSMStatus::ERR_MQTT_PAYLOAD_REJECTED;
-    logf("[LiteGSM] [PUB] Modem REJEITOU prompt '>' em CMQTTPAYLOAD (%u B).\n", (unsigned)len);
-    _failCount++;
-    return false;
-  }
-  _diag.payloadPromptOk = true;
-  _serialAT.write((const uint8_t*)payload, len);
-  if (_modem.waitResponse(5000) != 1) {
-    _diag.lastStatus = LiteGSMStatus::ERR_MQTT_PAYLOAD_REJECTED;
-    logf("[LiteGSM] [PUB] Erro ao confirmar gravacao do payload na UART.\n");
-    _failCount++;
-    return false;
-  }
-
-  // 4. Dispara publicação em QoS 1 e aguarda PUBACK real do broker
-  uint8_t timeoutS = constrain(_cfg.pubTimeoutS, 1, 180);
-  snprintf(cmd, sizeof(cmd), "+CMQTTPUB=%u,1,%u,%u", MQTT_IDX, timeoutS, retain ? 1 : 0);
-  logf("[LiteGSM] [PUB] Enviando %u B em QoS 1 (timeout=%us)...\n", (unsigned)len, timeoutS);
-
-  flushUART();
-  _modem.sendAT(cmd);
-  int8_t r = _modem.waitResponse((uint32_t)(timeoutS + 5) * 1000UL, GF("+CMQTTPUB:"), GF("ERROR"));
-  if (r == 1) {
-    String tail = _serialAT.readStringUntil('\n');
-    int comma = tail.indexOf(',');
-    int err = (comma >= 0) ? tail.substring(comma + 1).toInt() : -1;
-    _diag.lastMqttErr = err;
-
-    logf("[LiteGSM] [PUB] CMQTTPUB -> err=%d (%s) | TopicPrompt=%d PayloadPrompt=%d\n",
-         err, decodeMqttError(err), _diag.topicPromptOk, _diag.payloadPromptOk);
-
-    if (err == 0) {
-      _diag.lastStatus = LiteGSMStatus::OK;
-      _failCount = 0;
-      return true;
+    if (!topic || !payload || len == 0 || len > 10240) {
+        _diag.lastStatus = LiteGSMStatus::ERR_PAYLOAD_TOO_LARGE;
+        logf("[LiteGSM] [PUB] Abortado: tamanho invalido (%u B | max 10240 B)\n", (unsigned)len);
+        return false;
     }
-  } else {
-    logf("[LiteGSM] [PUB] Timeout ou ERROR aguardando PUBACK do broker.\n");
-  }
 
-  _diag.lastStatus = LiteGSMStatus::ERR_MQTT_PUB_FAILED;
-  _failCount++;
-  return false;
+    // barreira anti-falso-positivo
+    LiteGSMStatus st = preFlightCheck(true, false);
+    if (st != LiteGSMStatus::OK) {
+        logf("[LiteGSM] [PUB] Abortado no Pre-Flight -> %s\n", statusToString(st));
+        _failCount++;
+        return false;
+    }
+
+    char cmd[64];
+
+    // define Tópico
+    size_t topicLen = strlen(topic);
+    snprintf(cmd, sizeof(cmd), "+CMQTTTOPIC=%u,%u", MQTT_IDX, (unsigned)topicLen);
+
+    if (!sendATExpect(cmd, ">", 3000)) {
+        _diag.lastStatus = LiteGSMStatus::ERR_MQTT_TOPIC_REJECTED;
+        logf("[LiteGSM] [PUB] Modem REJEITOU prompt '>' em CMQTTTOPIC.\n");
+        _failCount++;
+        return false;
+    }
+    _diag.topicPromptOk = true;
+    _serialAT.write((const uint8_t*)topic, topicLen);
+
+    if (_modem.waitResponse(3000) != 1) {
+        _diag.lastStatus = LiteGSMStatus::ERR_MQTT_TOPIC_REJECTED;
+        logf("[LiteGSM] [PUB] Erro ao confirmar bytes do topico.\n");
+        _failCount++;
+        return false;
+    }
+
+    // define Payload (audita prompt '>')
+    snprintf(cmd, sizeof(cmd), "+CMQTTPAYLOAD=%u,%u", MQTT_IDX, (unsigned)len);
+    if (!sendATExpect(cmd, ">", 3000)) {
+        _diag.lastStatus = LiteGSMStatus::ERR_MQTT_PAYLOAD_REJECTED;
+        logf("[LiteGSM] [PUB] Modem REJEITOU prompt '>' em CMQTTPAYLOAD (%u B).\n", (unsigned)len);
+        _failCount++;
+        return false;
+    }
+    _diag.payloadPromptOk = true;
+    _serialAT.write((const uint8_t*)payload, len);
+
+    if (_modem.waitResponse(5000) != 1) {
+        _diag.lastStatus = LiteGSMStatus::ERR_MQTT_PAYLOAD_REJECTED;
+        logf("[LiteGSM] [PUB] Erro ao confirmar gravacao do payload na UART.\n");
+        _failCount++;
+        return false;
+    }
+
+    // dispara publicação em QoS 1 e aguarda PUBACK real do broker
+    uint8_t timeoutS = constrain(_cfg.pubTimeoutS, 1, 180);
+    snprintf(cmd, sizeof(cmd), "+CMQTTPUB=%u,1,%u,%u", MQTT_IDX, timeoutS, retain ? 1 : 0);
+    logf("[LiteGSM] [PUB] Enviando %u B em QoS 1 (timeout=%us)...\n", (unsigned)len, timeoutS);
+
+    flushUART();
+    _modem.sendAT(cmd);
+    int8_t r = _modem.waitResponse((uint32_t)(timeoutS + 5) * 1000UL, GF("+CMQTTPUB:"), GF("ERROR"));
+
+    if (r == 1)
+    {
+        String tail = _serialAT.readStringUntil('\n');
+        int comma = tail.indexOf(',');
+        int err = (comma >= 0) ? tail.substring(comma + 1).toInt() : -1;
+        _diag.lastMqttErr = err;
+
+        logf("[LiteGSM] [PUB] CMQTTPUB -> err=%d (%s) | TopicPrompt=%d PayloadPrompt=%d\n",
+                err, decodeMqttError(err), _diag.topicPromptOk, _diag.payloadPromptOk);
+
+        if (err == 0) {
+            _diag.lastStatus = LiteGSMStatus::OK;
+            _failCount = 0;
+            return true;
+        }
+    } else {
+        logf("[LiteGSM] [PUB] Timeout ou ERROR aguardando PUBACK do broker.\n");
+    }
+
+    _diag.lastStatus = LiteGSMStatus::ERR_MQTT_PUB_FAILED;
+    _failCount++;
+    return false;
 }
 
 
@@ -745,7 +750,7 @@ bool LiteGSM::publishSmart(const char* topic, const String& payload, size_t maxC
         return publishQoS1(topic, payload, false);
     }
 
-    // Reserva margem para o envelope JSON: {"m":"XXXX","i":12,"n":12,"d":"..."} (~48 B)
+    // Reserva margem para o envelope JSON {"m":"XXXX","i":12,"n":12,"d":"..."} (~48 B)
     const size_t dataPerChunk = (limit > 64) ? (limit - 64) : limit;
     const size_t totalLen     = payload.length();
     const size_t totalParts   = (totalLen + dataPerChunk - 1) / dataPerChunk;
@@ -753,8 +758,7 @@ bool LiteGSM::publishSmart(const char* topic, const String& payload, size_t maxC
     char msgId[12];
     snprintf(msgId, sizeof(msgId), "%04X", ++_msgSeq);
 
-    logf("[LiteGSM] [SMART] Payload (%u B) > limite (%u B). Fragmentando em %u partes (id=%s)\n",
-        (unsigned)totalLen, (unsigned)limit, (unsigned)totalParts, msgId);
+    logf("[LiteGSM] [SMART] Payload (%u B) > limite (%u B). Fragmentando em %u partes (id=%s)\n",(unsigned)totalLen, (unsigned)limit, (unsigned)totalParts, msgId);
 
     for (size_t idx = 0; idx < totalParts; idx++)
     {
@@ -856,7 +860,7 @@ bool LiteGSM::recoverConnection()
     logf("[LiteGSM] [RECOVERY] Iniciando recuperacao (falhas=%u)...\n", _failCount);
 
     if (!checkUART(true)) {
-    if (_uartFails >= 3) {
+    if (_uartFails >= ATTEMPTS_SYNC_UART) {
         pulsePowerKey();
         _uartFails = 0;
     }
@@ -908,22 +912,22 @@ bool LiteGSM::sleep(bool disableRF)
     mqttDisconnect();
 
     if (disableRF) {
-    _modem.gprsDisconnect();
-    safeDelay(500);
-    if (!sendATExpect("+CFUN=4", "OK", 3000)) {
-        logf("[LiteGSM] Erro ao entrar em modo aviao (CFUN=4).\n");
-        return false;
-    }
+        _modem.gprsDisconnect();
+        safeDelay(500);
+        if (!sendATExpect("+CFUN=4", "OK", 3000)) {
+            logf("[LiteGSM] Erro ao entrar em modo aviao (CFUN=4).\n");
+            return false;
+        }
     }
 
     if (!sendATExpect("+CSCLK=1", "OK", 2000)) {
-    logf("[LiteGSM] Erro em CSCLK=1.\n");
-    return false;
+        logf("[LiteGSM] Erro em CSCLK=1.\n");
+        return false;
     }
 
     if (_cfg.dtrPin >= 0) {
-    digitalWrite(_cfg.dtrPin, _cfg.dtrSleepLevel);
-    safeDelay(100);
+        digitalWrite(_cfg.dtrPin, _cfg.dtrSleepLevel);
+        safeDelay(100);
     }
     logf("[LiteGSM] Modem em Sleep.\n");
     return true;
