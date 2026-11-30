@@ -7,6 +7,12 @@
 
 #include <Arduino.h>
 
+#if defined(ESP32)
+  #include <driver/gpio.h>
+  #include <driver/rtc_io.h>
+  #include <esp_sleep.h>
+#endif
+
 #ifndef TINY_GSM_MODEM_A7670
   #define TINY_GSM_MODEM_A7670
 #endif
@@ -53,6 +59,11 @@ struct LiteGSMConfig
   int8_t  dtrPin          = 5;          // Pino SLEEP/DTR (-1 se não usado)
   uint8_t dtrSleepLevel   = LOW;        // Ajuste conforme fabricante do modulo
   uint8_t dtrWakeLevel    = HIGH;       // Ajuste conforme fabricante do modulo
+
+  // Pinos UART (opcionais, mas recomendados para blindagem no Deep Sleep)
+  int8_t  uartRxPin       = 16;     // -1 se não quiser que LiteGSM gerencie RX no sleep
+  int8_t  uartTxPin       = 17;     // -1 se não quiser que LiteGSM gerencie TX no sleep
+  uint32_t dtrWakeStabMs  = 300;    // Estabilização da UART após pulsar DTR (ms)
 
   // Configurações Rede Celular
   const char* apn         = "timbrasil.br";
@@ -183,11 +194,26 @@ public:
     static const char* decodeMqttError(int err);
     static const char* statusToString(LiteGSMStatus st);
 
+    // Ciclo de vida ciente de Deep Sleep / Light Sleep do ESP32
+    bool beginOrResume();     // Substitui begin() no setup() ,  detecta Cold Boot vs Wakeup
+    
+    bool prepareForEspDeepSleep(bool disableRF = false, bool modemPowerCut = false, HardwareSerial* hwSerial = nullptr);
+    void releaseSleepPinHolds(bool keepModemAsleep = false);
+
+    // Utilitários de trava segura (funcionam tanto para RTC GPIO quanto para Digital GPIO)
+    static void lockPinState(int8_t pin, uint8_t level);
+    static void lockPinHighZ(int8_t pin);
+    static void unlockPinSafe(int8_t pin, uint8_t mode, uint8_t preloadedLevel);
+    static bool isWakingFromDeepSleep();
+    uint32_t    getRtcBootCount() const;
+
     // Acesso direto ao TinyGsm subjacente (GPS, HTTP, FS, etc.)
     TinyGsm& rawModem() { return _modem; }
 
 private:
 
+    bool _holdsReleased = false;
+    
     Stream&         _serialAT;
     TinyGsm         _modem;
     LiteGSMConfig   _cfg;

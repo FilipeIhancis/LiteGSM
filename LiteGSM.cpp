@@ -7,10 +7,22 @@
 #include <stdarg.h>
 
 #if defined(ESP32)
-  #include <esp_system.h>
+    #include <esp_system.h>
+
+    static constexpr uint32_t LITEGSM_RTC_MAGIC = 0xA767051E;
+
+    RTC_DATA_ATTR static struct {
+    uint32_t magic;
+    uint32_t bootCount;
+    uint16_t msgSeq;
+    uint16_t failCount;
+    bool     modemSleeping;
+    } g_rtcState = {0, 0, 0, 0, false};
 #endif
 
+
 LiteGSM::LiteGSM(Stream& atSerial) : _serialAT(atSerial), _modem(atSerial) {}
+
 
 void LiteGSM::setConfig(const LiteGSMConfig& cfg)
 {
@@ -22,14 +34,17 @@ void LiteGSM::setConfig(const LiteGSMConfig& cfg)
     }
 }
 
+
 void LiteGSM::setDebug(bool enabled, Stream* debugStream) {
   _debugMode = enabled;
   _dbg = debugStream ? debugStream : &Serial;
 }
 
+
 void LiteGSM::setWdtCallback(WdtFeedCallback cb) {
   _wdtCb = cb;
 }
+
 
 void LiteGSM::safeDelay(uint32_t ms) {
   uint32_t start = millis();
@@ -39,11 +54,13 @@ void LiteGSM::safeDelay(uint32_t ms) {
   }
 }
 
+
 void LiteGSM::flushUART() {
   while (_serialAT.available()) {
     _serialAT.read();
   }
 }
+
 
 void LiteGSM::logf(const char* fmt, ...)
 {
@@ -55,6 +72,7 @@ void LiteGSM::logf(const char* fmt, ...)
     va_end(args);
     _dbg->print(buf);
 }
+
 
 String LiteGSM::buildDefaultClientId()
 {
@@ -69,6 +87,195 @@ String LiteGSM::buildDefaultClientId()
     #endif
 }
 
+
+bool LiteGSM::isWakingFromDeepSleep() {
+#if defined(ESP32)
+  esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
+  return (cause != ESP_SLEEP_WAKEUP_UNDEFINED && g_rtcState.magic == LITEGSM_RTC_MAGIC);
+#else
+  return false;
+#endif
+}
+
+uint32_t LiteGSM::getRtcBootCount() const {
+#if defined(ESP32)
+  return g_rtcState.bootCount;
+#else
+  return 0;
+#endif
+}
+
+void LiteGSM::lockPinState(int8_t pin, uint8_t level) {
+  if (pin < 0) return;
+#if defined(ESP32)
+  gpio_num_t g = static_cast<gpio_num_t>(pin);
+  pinMode(pin, OUTPUT);
+  digitalWrite(pin, level);
+
+  if (rtc_gpio_is_valid_gpio(g)) {
+    rtc_gpio_hold_en(g);
+  } else {
+    gpio_hold_en(g);
+  }
+#endif
+}
+
+void LiteGSM::lockPinHighZ(int8_t pin) {
+  if (pin < 0) return;
+#if defined(ESP32)
+  gpio_num_t g = static_cast<gpio_num_t>(pin);
+  if (rtc_gpio_is_valid_gpio(g)) {
+    rtc_gpio_isolate(g); // Desconecta pull-up/down e circuitos internos (consumo mínimo)
+  } else {
+    pinMode(pin, INPUT);
+    gpio_pullup_dis(g);
+    gpio_pulldown_dis(g);
+    gpio_hold_en(g);
+  }
+#endif
+}
+
+void LiteGSM::unlockPinSafe(int8_t pin, uint8_t mode, uint8_t preloadedLevel) {
+  if (pin < 0) return;
+#if defined(ESP32)
+  gpio_num_t g = static_cast<gpio_num_t>(pin);
+
+  // 1. Pré-carrega a direção e o nível ANTES de soltar o latch (elimina glitch)
+  if (mode == OUTPUT) {
+    pinMode(pin, OUTPUT);
+    digitalWrite(pin, preloadedLevel);
+  } else {
+    pinMode(pin, mode);
+  }
+
+  // 2. Libera o hold do pino (RTC ou Digital)
+  if (rtc_gpio_is_valid_gpio(g)) {
+    rtc_gpio_hold_dis(g);
+  } else {
+    gpio_hold_dis(g);
+  }
+#endif
+}
+
+void LiteGSM::releaseSleepPinHolds(bool keepModemAsleep)
+{
+    #if defined(ESP32)
+        uint8_t dtrTarget = keepModemAsleep ? _cfg.dtrSleepLevel : _cfg.dtrWakeLevel;
+        unlockPinSafe(_cfg.dtrPin, OUTPUT, dtrTarget);
+        unlockPinSafe(_cfg.uartTxPin, OUTPUT, HIGH);
+        unlockPinSafe(_cfg.uartRxPin, INPUT, LOW);
+
+        if (_cfg.pwrKeyPin >= 0) {
+            unlockPinSafe(_cfg.pwrKeyPin, OUTPUT, HIGH);
+        }
+
+        gpio_deep_sleep_hold_dis();
+        _holdsReleased = true; // Impede que beginOrResume() reexecute pinMode nos pinos UART
+    #endif
+}
+
+
+bool LiteGSM::prepareForEspDeepSleep(bool disableRF, bool modemPowerCut, HardwareSerial* hwSerial)
+{
+    logf("[LiteGSM] Preparando GPIOs e modem para ESP32 Deep Sleep...\n");
+
+    if (!modemPowerCut) {
+    mqttDisconnect();
+    if (disableRF) {
+        _modem.gprsDisconnect();
+        safeDelay(300);
+        sendATExpect("+CFUN=4", "OK", 3000);
+    }
+    if (!sendATExpect("+CSCLK=1", "OK", 2000)) {
+        logf("[LiteGSM] Aviso: CSCLK=1 sem OK — forcando nivel DTR mesmo assim.\n");
+    }
+    if (_cfg.dtrPin >= 0) {
+        pinMode(_cfg.dtrPin, OUTPUT);
+        digitalWrite(_cfg.dtrPin, _cfg.dtrSleepLevel);
+        safeDelay(100);
+    }
+    }
+
+    // Drena e encerra o periférico UART ANTES de travar TX/RX como GPIO
+    _serialAT.flush();
+    if (hwSerial) {
+    hwSerial->end();
+    }
+
+    #if defined(ESP32)
+    g_rtcState.magic         = LITEGSM_RTC_MAGIC;
+    g_rtcState.msgSeq        = _msgSeq;
+    g_rtcState.failCount     = _failCount;
+    g_rtcState.modemSleeping = true;
+
+    if (modemPowerCut) {
+    lockPinHighZ(_cfg.dtrPin);
+    lockPinHighZ(_cfg.uartTxPin);
+    lockPinHighZ(_cfg.uartRxPin);
+    } else {
+    lockPinState(_cfg.dtrPin, _cfg.dtrSleepLevel);
+    lockPinState(_cfg.uartTxPin, HIGH);
+    lockPinHighZ(_cfg.uartRxPin);
+    }
+
+    gpio_deep_sleep_hold_en();
+    _holdsReleased = false;
+    #endif
+    return true;
+}
+
+
+bool LiteGSM::beginOrResume()
+{
+    #if defined(ESP32)
+        if (isWakingFromDeepSleep())
+        {
+            g_rtcState.bootCount++;
+            _msgSeq    = g_rtcState.msgSeq;
+            _failCount = g_rtcState.failCount;
+
+            if (_resolvedClientId.isEmpty()) {
+                _resolvedClientId = (_cfg.clientId && strlen(_cfg.clientId) > 0) ? String(_cfg.clientId) : buildDefaultClientId();
+            }
+
+            logf("[LiteGSM] Wakeup de Deep Sleep (boot #%lu | msgSeq=%u)\n",
+                    g_rtcState.bootCount, _msgSeq);
+
+            // Só solta os holds se ainda não foram soltos antes de SerialAT.begin()
+            if (!_holdsReleased) {
+                releaseSleepPinHolds(false);
+            } else if (_cfg.dtrPin >= 0) {
+                digitalWrite(_cfg.dtrPin, _cfg.dtrWakeLevel);
+            }
+
+            safeDelay(_cfg.dtrWakeStabMs);
+            flushUART();
+
+            if (checkUART(true)) {
+                sendATExpect("+CSCLK=0", "OK", 1500);
+                sendATExpect("+CFUN=1", "OK", 5000);
+                g_rtcState.modemSleeping = false;
+                logf("[LiteGSM] Modem acordou intacto via DTR!\n");
+                return true;
+            }
+
+            logf("[LiteGSM] Modem nao respondeu apos DTR wake. Executando boot completo...\n");
+            return begin();
+        }
+        // Cold Boot
+        g_rtcState.magic         = LITEGSM_RTC_MAGIC;
+        g_rtcState.bootCount     = 1;
+        g_rtcState.msgSeq        = 0;
+        g_rtcState.failCount     = 0;
+        g_rtcState.modemSleeping = false;
+        if (!_holdsReleased) {
+            releaseSleepPinHolds(false);
+        }
+    #endif
+    return begin();
+}
+
+
 bool LiteGSM::sendATExpect(const char* cmd, const char* expected, uint32_t timeoutMs)
 {
     flushUART();
@@ -79,6 +286,7 @@ bool LiteGSM::sendATExpect(const char* cmd, const char* expected, uint32_t timeo
     }
     return (_modem.waitResponse(timeoutMs, expected) == 1);
 }
+
 
 String LiteGSM::sendATQuery(const char* cmd, uint32_t timeoutMs)
 {
