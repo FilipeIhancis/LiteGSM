@@ -17,6 +17,7 @@
 
 #include <TinyGsmClient.h>
 
+// Definições
 #define TCP_MTU             1500
 #define ATTEMPTS_SYNC_UART  3
 
@@ -26,7 +27,7 @@ enum class LiteGSMStatus : uint8_t
 {
   OK = 0,
   ERR_UART_NO_RESPONSE,
-  ERR_RADIO_OFF,
+  ERR_RADIO_OFF,                
   ERR_SIM_NOT_READY,
   ERR_SIGNAL_TOO_LOW,
   ERR_NOT_REGISTERED_LTE,
@@ -43,22 +44,23 @@ enum class LiteGSMStatus : uint8_t
   ERR_TIMEOUT
 };
 
+
 // Configurações do objeto LiteGSM
 struct LiteGSMConfig
 {
-  // Pinos (-1 desabilita controle por GPIO)
-  int8_t  pwrKeyPin       = -1;     // -1 = PWRKEY aterrado
+  // Pinos (-1 desabilita gpio)
+  int8_t  pwrKeyPin       = -1;         // -1 = PWRKEY aterrado
   int8_t  dtrPin          = 5;          // Pino SLEEP/DTR (-1 se não usado)
   uint8_t dtrSleepLevel   = LOW;        // Ajuste conforme fabricante do modulo
   uint8_t dtrWakeLevel    = HIGH;       // Ajuste conforme fabricante do modulo
 
-  // Rede Celular
+  // Configurações Rede Celular
   const char* apn         = "timbrasil.br";
   const char* gprsUser    = "tim";
   const char* gprsPass    = "tim";
   uint8_t     minCsq      = 8;          // Sinal mínimo aceitável (0..31) para tentar publicação mqtt
 
-  // Broker MQTT (pilha nativa AT+CMQTT*)
+  // Configurações Broker MQTT (pilha nativa AT+CMQTT*)
   const char* mqttHost    = "broker.hivemq.com";
   uint16_t    mqttPort    = 1883;
   const char* mqttUser    = "";
@@ -80,6 +82,7 @@ struct LiteGSMConfig
   uint32_t    pwrPulseMs   = 1500;
   uint32_t    bootStabMs   = 8000;
 };
+
  
 // Estrutura de telemetria e diagnose
 // OBS: Checar datasheet AX (na pasta)
@@ -96,19 +99,19 @@ struct LiteGSMDiag
   int           cipSendMode        = -1;            // Esperado: 1
   bool          mqttConnected      = false;
 
-  // Auditoria de envio MQTT nativo (QoS 1)
+  // MQTT nativo (QoS 1)
   bool          topicPromptOk      = false;
   bool          payloadPromptOk    = false;
   int           lastMqttErr        = 0;   // Código <err> do manual A7670
 
-  // Auditoria de socket TCP / CIPSEND
+  // socket TCP / CIPSEND
   bool          lastCipSendPrompt  = false;
   int           lastCipSendReq     = 0;
   int           lastCipSendCnf     = 0;
   uint32_t      tcpSentBytes       = 0;
   uint32_t      tcpAckBytes        = 0;
   uint32_t      tcpUnackedBytes    = 0;
-
+  
   uint32_t      freeHeap           = 0;
   LiteGSMStatus lastStatus         = LiteGSMStatus::OK;
 };
@@ -139,7 +142,7 @@ public:
     // Sessão MQTT Nativa (AT+CMQTT*)
     bool mqttConnect(const char* willTopic = nullptr, const char* willMsg = nullptr, uint8_t willQos = 1);
     bool mqttDisconnect();
-    bool isMqttReallyConnected(); // Consulta direta AT+CMQTTCONNECT? (sem cache!)
+    bool isMqttReallyConnected();   // Consulta direta AT+CMQTTCONNECT? (sem cache!)
 
     // Publicação com (QoS 1)
     bool publishQoS1(const char* topic, const char* payload, size_t len, bool retain = false);
@@ -184,6 +187,7 @@ public:
     TinyGsm& rawModem() { return _modem; }
 
 private:
+
     Stream&         _serialAT;
     TinyGsm         _modem;
     LiteGSMConfig   _cfg;
