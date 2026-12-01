@@ -3,6 +3,7 @@
 - filipeihancist@gmail.com
  ***********************************************************/
 
+#define TINY_GSM_MODEM_SIM7600
 #include <Arduino.h>
 #include "neotimer.h"
 #include "ESPEncrypt.h"
@@ -115,8 +116,7 @@ void loop()
                 if (gsm.publishSmart(MQTT_TOPIC, criptografado)) {
                     Serial.println("[APP] Entrega confirmada pelo broker (PUBACK QoS 1)!");
                 } else {
-                    Serial.printf("[APP] Falha real (%s).\n",
-                                  LiteGSM::statusToString(gsm.getLastDiag().lastStatus));
+                    Serial.printf("[APP] Falha real (%s).\n", LiteGSM::statusToString(gsm.getLastDiag().lastStatus));
                     // OBS: SALVAR BACKUP AQUI
                     gsm.recoverConnection();
                 }

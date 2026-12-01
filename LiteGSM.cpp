@@ -64,7 +64,8 @@ void LiteGSM::flushUART() {
 
 void LiteGSM::logf(const char* fmt, ...)
 {
-    if (!_debugMode || !_dbg) return;
+    if(!_debugMode || !_dbg) return;
+    
     char buf[256];
     va_list args;
     va_start(args, fmt);
@@ -301,7 +302,7 @@ String LiteGSM::sendATQuery(const char* cmd, uint32_t timeoutMs)
 void LiteGSM::pulsePowerKey()
 {
     if (_cfg.pwrKeyPin < 0) {
-        logf("[LiteGSM] PWRKEY desabilitado. Executando AT+CRESET.\n");
+        //logf("[LiteGSM] PWRKEY desabilitado. Executando AT+CRESET.\n");
         softResetModem();
         return;
     }
@@ -315,28 +316,31 @@ void LiteGSM::pulsePowerKey()
     safeDelay(_cfg.bootStabMs);
 }
 
-bool LiteGSM::softResetModem() {
-  logf("[LiteGSM] Aplicando Reset de Software (AT+CRESET)...\n");
-  sendATExpect("&F", "OK", 2000);
-  flushUART();
-  _serialAT.println("AT+CRESET");
+bool LiteGSM::softResetModem()
+{
+    logf("[LiteGSM] Aplicando Reset de Software (AT+CRESET)...\n");
+    sendATExpect("&F", "OK", 2000);
+    flushUART();
+    _serialAT.println("AT+CRESET");
 
-  uint32_t start = millis();
-  while ((uint32_t)(millis() - start) < 25000UL) {
-    safeDelay(1000);
-    if (sendATExpect("", "OK", 1000)) {
-      logf("[LiteGSM] Modem reiniciado com sucesso.\n");
-      sendATExpect("E0", "OK", 1500);
-      sendATExpect("+CSCLK=0", "OK", 1500);
-      sendATExpect("+CEDRXS=0", "OK", 1500);
-      sendATExpect("+CPSMS=0", "OK", 1500);
-      sendATExpect("+CFUN=1", "OK", 5000);
-      safeDelay(_cfg.cfunStabMs);
-      return true;
+    uint32_t start = millis();
+    while ((uint32_t)(millis() - start) < 25000UL)
+    {
+        safeDelay(1000);
+        
+        if (sendATExpect("", "OK", 1000)) {
+            logf("[LiteGSM] Modem reiniciado com sucesso.\n");
+            sendATExpect("E0", "OK", 1500);
+            sendATExpect("+CSCLK=0", "OK", 1500);
+            sendATExpect("+CEDRXS=0", "OK", 1500);
+            sendATExpect("+CPSMS=0", "OK", 1500);
+            sendATExpect("+CFUN=1", "OK", 5000);
+            safeDelay(_cfg.cfunStabMs);
+            return true;
+        }
     }
-  }
-  logf("[LiteGSM] ERRO: Modem nao respondeu apos AT+CRESET.\n");
-  return false;
+    logf("[LiteGSM] ERRO: Modem nao respondeu apos AT+CRESET.\n");
+    return false;
 }
 
 bool LiteGSM::begin()
@@ -1077,14 +1081,14 @@ bool LiteGSM::recoverConnection()
 
     // Reconexão limpa do MQTT
     if (_failCount <= 2) {
-        logf("[LiteGSM] [RECOVERY N1] Reconectando sessao MQTT...\n");
+        logf("[LiteGSM] [RECOVERY N1] Reconectando sessao MQTT\n");
         mqttDisconnect();
         return mqttConnect();
     }
 
     // Recicla PDP / GPRS
     if (_failCount <= 4) {
-        logf("[LiteGSM] [RECOVERY N2] Reciclando contexto PDP/GPRS...\n");
+        logf("[LiteGSM] [RECOVERY N2] Reciclando contexto PDP/GPRS\n");
         disconnectNetwork();
         safeDelay(2000);
         if (connectNetwork())   return mqttConnect();
@@ -1092,8 +1096,8 @@ bool LiteGSM::recoverConnection()
     }
 
     // Ciclo suave de RF (CFUN=0 -> CFUN=1)
-    if (_failCount <= 6){
-        logf("[LiteGSM] [RECOVERY N3] Ciclo de radio (CFUN=0/1)...\n");
+    if (_failCount <= 6) {
+        logf("[LiteGSM] [RECOVERY N3] Ciclo de radio (CFUN=0/1)\n");
         sendATExpect("+CFUN=0", "OK", 5000);
         safeDelay(1500);
         sendATExpect("+CFUN=1", "OK", 10000);
@@ -1188,7 +1192,7 @@ void LiteGSM::printDiagnostics(uint8_t tcpMux)
     #if defined(ESP32)
         _dbg->printf("ESP32 Heap  : %u bytes livres\n", ESP.getFreeHeap());
     #endif
-    _dbg->printf("Ultimo Stat : %s | LastMqttErr: %d (%s)\nstatusToString(_diag.lastStatus), _diag.lastMqttErr, decodeMqttError(_diag.lastMqttErr));
+    _dbg->printf("Ultimo Stat : %s | LastMqttErr: %d (%s)\n", statusToString(_diag.lastStatus), _diag.lastMqttErr, decodeMqttError(_diag.lastMqttErr));
     _dbg->println(F("--\n"));
 }
 

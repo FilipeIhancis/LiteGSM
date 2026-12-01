@@ -13,9 +13,15 @@
   #include <esp_sleep.h>
 #endif
 
-#ifndef TINY_GSM_MODEM_A7670
-  #define TINY_GSM_MODEM_A7670
+
+#if !defined(TINY_GSM_MODEM_SIM800) && \
+    !defined(TINY_GSM_MODEM_SIM7000) && \
+    !defined(TINY_GSM_MODEM_SIM7600) && \
+    !defined(TINY_GSM_MODEM_A7672X)
+  #define TINY_GSM_MODEM_SIM7600
 #endif
+
+#include <TinyGsmClient.h>
 
 #ifndef TINY_GSM_RX_BUFFER
   #define TINY_GSM_RX_BUFFER 1024
