@@ -22,6 +22,10 @@ Neotimer   publishTimer(30000);     // pub a cada 30 seg
 ESPEncrypt crypto(AES_KEY);
 LiteGSM    gsm(SerialAT);
 
+// teste payload grande:
+#include "PayloadTesteAccel.h"
+
+
 /**************************************************************************************************************************/
 void configGSM()
 {
@@ -60,6 +64,9 @@ void setup()
     // configura parâmetros e libera holds
     configGSM();
 
+    // sem teto para tx de bytes
+    crypto.setMaxOutputSize(0);
+
     // anexa os pinos 16 e 17 à UART1
     SerialAT.begin(115200, SERIAL_8N1, MODEM_RX, MODEM_TX);
     gsm.attachHardwareSerial(&SerialAT, 115200);
@@ -75,7 +82,7 @@ void setup()
         // Deixa GPRS/LTE firmado, sem socket MQTT e com o modem em sleep
         gsm.sleepKeepingNetwork(false);
     } else {
-        Serial.printf("[APP] FALHA no beginOrResume()! Status: %s\n", LiteGSM::statusToString(gsm.getLastDiag().lastStatus));
+        Serial.printf("[APP] FALHA no beginOrResume()\n Status: %s\n", LiteGSM::statusToString(gsm.getLastDiag().lastStatus));
         gsm.printDiagnostics(); // Mostra CPIN, CSQ, CEREG e CFUN mesmo quando o setup falha
     }
 
@@ -91,6 +98,8 @@ void loop()
     // publicação a cada 30 segundos
     if (publishTimer.repeat())
     {
+        Serial.println();
+
         // acorda modem via DTR mantendo o GPRS/LTE intacto
         if (!gsm.wake(false)) {
             Serial.println("[APP] Falha ao acordar modem -> tentando recuperacao...");
@@ -111,7 +120,8 @@ void loop()
         if (gsm.getState() == LiteGSMState::MQTT_READY)
         {
             // Criptografa o payload JSON antes de publicar
-            String json = "{\"id\":\"E01\",\"sens\":{\"temp_C\":23.5,\"umidade_perc\":62}}";
+            //String json = "{\"id\":\"E01\",\"sens\":{\"temp_C\":23.5,\"umidade_perc\":62}}";
+            String json = FPSTR(JSON_TESTE_ACCEL_GRANDE);
             String criptografado = crypto.encryptString(json);
 
             // Publica o payload criptografado em QoS 1 (espera PUBACK do broker)
@@ -126,5 +136,6 @@ void loop()
 
         // desconecta MQTT (fecha socket) e volta para sleep mantendo GPRS/LTE
         gsm.sleepKeepingNetwork(false);
+        Serial.println();
     }
 }
