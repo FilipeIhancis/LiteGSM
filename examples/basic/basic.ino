@@ -58,14 +58,14 @@ void setup()
 {
     Serial.begin(115200);
 
-    // 1º: configura parâmetros e libera holds (ANTES da UART!)
+    // configura parâmetros e libera holds
     configGSM();
 
-    // 2º: agora sim anexa os pinos 16 e 17 à UART1
+    // anexa os pinos 16 e 17 à UART1
     SerialAT.begin(115200, SERIAL_8N1, MODEM_RX, MODEM_TX);
     gsm.attachHardwareSerial(&SerialAT, 115200);
 
-    // 3º: inicializa modem, rede e conecta MQTT
+    // inicializa modem, rede e conecta MQTT
     if (gsm.beginOrResume()) {
         if (gsm.connectNetwork()) {
             gsm.mqttConnect();
@@ -82,7 +82,8 @@ void loop()
 {
     gsm.update(); // Escuta URCs passivamente (0 spam AT) e checa saúde a cada 30s
 
-    if (publishTimer.repeat()) {
+    if (publishTimer.repeat())
+    {
         if (gsm.getState() == LiteGSMState::NET_READY) {
             gsm.mqttConnect();
         }
@@ -93,8 +94,7 @@ void loop()
             if (gsm.publishSmart(MQTT_TOPIC, criptografado)) {
                 Serial.println("[APP] Entrega confirmada (PUBACK QoS 1)!");
             } else {
-                Serial.printf("[APP] Falha (%s) -> gravar backup local\n",
-                              LiteGSM::statusToString(gsm.getLastDiag().lastStatus));
+                Serial.printf("[APP] Falha (%s) -> gravar backup local\n", LiteGSM::statusToString(gsm.getLastDiag().lastStatus));
             }
         }
     }

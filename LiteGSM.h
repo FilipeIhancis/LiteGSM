@@ -87,14 +87,13 @@ struct LiteGSMConfig {
   const char* gprsUser    = "tim";
   const char* gprsPass    = "tim";
   uint8_t     minCsq      = 8;
-  uint16_t    minVbatMv   = 3500;       // Alerta de tensão baixa via AT+CBC (mV)
 
   // Broker MQTT (pilha nativa AT+CMQTT*)
   const char* mqttHost    = "broker.hivemq.com";
   uint16_t    mqttPort    = 1883;
   const char* mqttUser    = "";
   const char* mqttPass    = "";
-  const char* clientId    = "";         // Vazio = MAC determinístico do ESP32
+  const char* clientId    = "";         // Vazio = MAC determinístico do ESP32 (mac address)
   uint16_t    keepAliveS  = 60;
   uint8_t     pubTimeoutS = 30;
   uint8_t     opTimeoutS  = 30;
@@ -117,35 +116,36 @@ struct LiteGSMConfig {
   uint32_t    bootStabMs   = 8000;
 };
 
-struct LiteGSMDiag {
+struct LiteGSMDiag
+{
   LiteGSMState  state              = LiteGSMState::UNINITIALIZED;
-  bool          uartOk             = false;
-  bool          radioOn            = false;
-  bool          simReady           = false;
-  int           csq                = 99;
-  int           ceregStat          = -1;
-  bool          pdpActive          = false;
-  String        localIP            = "0.0.0.0";
-  bool          netOpen            = false;
-  int           cipSendMode        = -1;
-  bool          mqttConnected      = false;
-  uint16_t      vbatMv             = 0;         // Tensão interna do módulo (AT+CBC)
-  uint16_t      unexpectedReboots  = 0;         // Contador de reboots detectados via URC
+  bool          uartOk             = false;       // UART respondeu AT
+  bool          radioOn            = false;       // +CFUN=1
+  bool          simReady           = false;       // +CPIN=READY
+  int           csq                = 99;          // 99 = sem sinal | 0-31 = CSQ
+  int           ceregStat          = -1;          // -1 = desconhecido | 0-5 = CEREG status
+  bool          pdpActive          = false;       // +CGACT=1
+  String        localIP            = "0.0.0.0";   // IP obtido via +CGPADDR
+  bool          netOpen            = false;       // +CIPSTATUS=0,1,2,3,4,5
+  int           cipSendMode        = -1;          // -1 = desconhecido | 0=Normal | 1=Prompt | 2=Raw
+  bool          mqttConnected      = false;       // +CMQTTCONN:0,0
+  uint16_t      vbatMv             = 0;           // Tensão interna do módulo (AT+CBC)
+  uint16_t      unexpectedReboots  = 0;           // Contador de reboots detectados via URC
 
   // Auditoria MQTT QoS 1
-  bool          topicPromptOk      = false;
-  bool          payloadPromptOk    = false;
-  int           lastMqttErr        = 0;
+  bool          topicPromptOk      = false;     // +CMQTTTOPIC:0,> recebido
+  bool          payloadPromptOk    = false;     // +CMQTTPAYLOAD:0,> recebido
+  int           lastMqttErr        = 0;         // Último erro retornado pelo broker (0=OK)
 
   // Auditoria TCP raw / CIPSEND
-  bool          lastCipSendPrompt  = false;
-  int           lastCipSendReq     = 0;
-  int           lastCipSendCnf     = 0;
-  uint32_t      tcpSentBytes       = 0;
-  uint32_t      tcpAckBytes        = 0;
-  uint32_t      tcpUnackedBytes    = 0;
+  bool          lastCipSendPrompt  = false;   
+  int           lastCipSendReq     = 0;    
+  int           lastCipSendCnf     = 0;   
+  uint32_t      tcpSentBytes       = 0;  
+  uint32_t      tcpAckBytes        = 0;       
+  uint32_t      tcpUnackedBytes    = 0;   
 
-  uint32_t      freeHeap           = 0;
+  uint32_t      freeHeap           = 0;                   
   LiteGSMStatus lastStatus         = LiteGSMStatus::OK;
 };
 
@@ -173,9 +173,6 @@ public:
   bool sleep(bool disableRF = false);
   bool wake(bool wakeRF = false);
 
-  // Teste de bancada p/ confirmar polaridade física do pino DTR da sua placa
-  bool verifySleepEntered();
-
   // Sessão MQTT Nativa (AT+CMQTT*)
   bool mqttConnect(const char* willTopic = nullptr, const char* willMsg = nullptr, uint8_t willQos = 1);
   bool mqttDisconnect(bool stopService = false);
@@ -191,7 +188,6 @@ public:
   bool checkRadioCFUN();
   bool checkSIM(uint32_t timeoutMs = 10000UL);
   bool checkSignal(int* outCsq = nullptr);
-  bool checkVoltage(uint16_t* outMv = nullptr);
   bool checkLteRegistration(int* outStat = nullptr);
   bool checkPDPContext(bool autoReactivate = false);
   bool checkIP(String* outIp = nullptr);
@@ -221,10 +217,10 @@ public:
   bool   sendATExpect(const char* cmd, const char* expected = "OK", uint32_t timeoutMs = 2000UL);
   String getModemTime();
 
-  const LiteGSMDiag& getLastDiag() const      { return _diag; }
-  LiteGSMState       getState() const         { return _state; }
-  bool               isSleeping() const       { return _isSleeping; }
-  uint16_t           getConsecutiveFails() const { return _failCount; }
+  const LiteGSMDiag& getLastDiag() const          { return _diag; }
+  LiteGSMState       getState() const             { return _state; }
+  bool               isSleeping() const           { return _isSleeping; }
+  uint16_t           getConsecutiveFails() const  { return _failCount; }
 
   static const char* decodeMqttError(int err);
   static const char* statusToString(LiteGSMStatus st);
