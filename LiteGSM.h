@@ -68,7 +68,8 @@ enum class LiteGSMStatus : uint8_t {
   ERR_TIMEOUT
 };
 
-struct LiteGSMConfig {
+struct LiteGSMConfig
+{
   // Pinos (-1 desabilita controle por GPIO)
   int8_t  pwrKeyPin       = -1;         // -1 = PWRKEY aterrado (usa AT+CRESET)
   int8_t  dtrPin          = 5;          // Pino SLEEP/DTR (-1 se não usado)
@@ -100,12 +101,10 @@ struct LiteGSMConfig {
   bool        cleanSession = false;
   bool        useTls      = false;
   uint8_t     sslCtxIndex = 0;
-
   // Gestão de estabilidade do serviço MQTT e gsm.update()
   bool        stopMqttOnSleep       = false;    // false evita derrubar/recriar stack a cada ciclo
   uint32_t    healthCheckIntervalMs = 30000UL;  // Intervalo entre checagens ativas no update()
   bool        autoRecoverInUpdate   = true;     // Permite recuperação controlada com backoff no update()
-
   // Fragmentação de aplicação (publishSmart)
   size_t      maxChunkSize = 1200;
 
@@ -131,20 +130,18 @@ struct LiteGSMDiag
   bool          mqttConnected      = false;       // +CMQTTCONN:0,0
   uint16_t      vbatMv             = 0;           // Tensão interna do módulo (AT+CBC)
   uint16_t      unexpectedReboots  = 0;           // Contador de reboots detectados via URC
-
-  // Auditoria MQTT QoS 1
+  // MQTT QoS 1
   bool          topicPromptOk      = false;     // +CMQTTTOPIC:0,> recebido
   bool          payloadPromptOk    = false;     // +CMQTTPAYLOAD:0,> recebido
   int           lastMqttErr        = 0;         // Último erro retornado pelo broker (0=OK)
-
-  // Auditoria TCP raw / CIPSEND
+  // Auditoria TCP/CIPSEND
   bool          lastCipSendPrompt  = false;   
   int           lastCipSendReq     = 0;    
   int           lastCipSendCnf     = 0;   
   uint32_t      tcpSentBytes       = 0;  
   uint32_t      tcpAckBytes        = 0;       
   uint32_t      tcpUnackedBytes    = 0;   
-
+  // memoria
   uint32_t      freeHeap           = 0;                   
   LiteGSMStatus lastStatus         = LiteGSMStatus::OK;
 };
@@ -154,16 +151,17 @@ using WdtFeedCallback = void (*)();
 class LiteGSM
 {
 public:
+
   explicit LiteGSM(Stream& atSerial);
 
   void setConfig(const LiteGSMConfig& cfg);
   void setDebug(bool enabled, Stream* debugStream = &Serial);
   void setWdtCallback(WdtFeedCallback cb);
 
-  // Monitoramento não-bloqueante para chamar no loop() (0 spam AT!)
+  // monitoramento nao bloqueante
   void update();
 
-  // Ciclo de vida do hardware e rede
+  // cuclo de vida do hardware e rede
   bool begin();
   bool beginOrResume();
   bool connectNetwork(uint32_t netTimeoutMs = 60000UL, bool forceReconnect = false);
@@ -174,7 +172,7 @@ public:
   bool sleepKeepingNetwork(bool stopMqttService = false);
   bool wake(bool wakeRF = false);
 
-  // Sessão MQTT Nativa (AT+CMQTT*)
+  // Sessão MQTT Nativa do modulo gsm a7670
   bool mqttConnect(const char* willTopic = nullptr, const char* willMsg = nullptr, uint8_t willQos = 1);
   bool mqttDisconnect(bool stopService = false);
   bool isMqttReallyConnected();
@@ -184,7 +182,7 @@ public:
   bool publishQoS1(const char* topic, const String& payload, bool retain = false);
   bool publishSmart(const char* topic, const String& payload, size_t maxChunkOverride = 0);
 
-  // Camada Anti-Falso-Positivo
+  // camada para ver. de falsos positivos
   bool checkUART(bool attemptSync = true);
   bool checkRadioCFUN();
   bool checkSIM(uint32_t timeoutMs = 10000UL);
@@ -199,8 +197,8 @@ public:
 
   LiteGSMStatus preFlightCheck(bool checkMqtt = true, bool checkRawTcp = false, uint8_t tcpMux = 0);
   bool sendRawTcpChecked(uint8_t mux, const uint8_t* data, size_t len, uint32_t ackTimeoutMs = 15000UL);
-
-  // Recuperação escalonada (Níveis 1 a 4)
+  
+  // recuperacao da conexao (pensando no futuro ja)
   bool recoverConnection();
 
   // ESP32 Deep Sleep seguro

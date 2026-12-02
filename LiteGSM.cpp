@@ -57,12 +57,17 @@ void LiteGSM::setState(LiteGSMState st) {
   }
 }
 
-void LiteGSM::safeDelay(uint32_t ms) {
+void LiteGSM::safeDelay(uint32_t ms)
+{
   // funcao responsavel por atrasar a execucao de forma segura, alimentando o watchdog se necessario
   uint32_t start = millis();
   while ((uint32_t)(millis() - start) < ms) {
     if (_wdtCb) _wdtCb();
-    yield();
+    #if defined(ESP32)
+      vTaskDelay(pdMS_TO_TICKS(1));
+    #else
+      yield();
+    #endif
   }
 }
 
@@ -538,6 +543,7 @@ bool LiteGSM::beginOrResume()
       drainURCs();
 
       // Se a UART responder, tenta acordar o modem via DTR (AT+CSCLK=0) e verifica se o rádio está ativo
+      // Se a UART responder, tenta acordar o modem via DTR (AT+CSCLK=0) e verifica se o rádio está ativo
       if (checkUART(true)) {
         sendATExpect("+CSCLK=0", "OK", 1500);     // Desativa sleep do modem
         if (!checkRadioCFUN()) {                  // Se o rádio estiver desligado, liga o rádio (CFUN=1)
@@ -545,10 +551,13 @@ bool LiteGSM::beginOrResume()
           safeDelay(_cfg.cfunStabMs);
         }
         g_rtcState.modemSleeping = false;
-        setState(checkIP() ? LiteGSMState::NET_READY : LiteGSMState::NET_DISCONNECTED);
+        // Valida LTE + PDP + IP (evita falso NET_READY por IP em cache apos CFUN=4)
+        bool netOk = checkLteRegistration() && checkPDPContext(false) && checkIP();
+        setState(netOk ? LiteGSMState::NET_READY : LiteGSMState::NET_DISCONNECTED);
         logf("[LiteGSM] Modem acordou intacto via DTR!\n");
         return true;
       }
+
       // Se a UART não responder, assume que o modem reiniciou sozinho e força boot completo
       logf("[LiteGSM] Sem resposta apos DTR wake. Executando boot completo...\n");
       return begin();
@@ -1263,21 +1272,18 @@ bool LiteGSM::mqttDisconnect(bool stopService)
     _modem.sendAT("+CMQTTDISC=0,10");
     _modem.waitResponse(10000UL, GF("+CMQTTDISC:"), GF("ERROR"));
   }
-  // Libera apenas o client_index 0 caso exista sessão isolada
-  sendATExpect("+CMQTTREL=0", "OK", 2000);
 
-  /*
-  // Se o serviço MQTT estiver ativo e o usuário solicitou parar, encerra o serviço
+  // Libera apenas o client_index 0 caso o serviço MQTT esteja iniciado (evita erro antes do 1o connect)
+  if (_mqttServiceStarted) {
+    sendATExpect("+CMQTTREL=0", "OK", 2000);
+  }
+
+  // Encerra serviço MQTT somente quando explicitamente solicitado (ex.: Recuperacao N2/N3)
   if (stopService && _mqttServiceStarted) {
     drainURCs();
     _modem.sendAT("+CMQTTSTOP");
     _modem.waitResponse(5000UL, GF("+CMQTTSTOP:"), GF("ERROR"));
     _mqttServiceStarted = false;
-  }
-  */
-
-  if (_mqttServiceStarted) {
-    sendATExpect("+CMQTTREL=0", "OK", 2000);
   }
 
   // Atualiza estado interno e flags de diagnóstico
