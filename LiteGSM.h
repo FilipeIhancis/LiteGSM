@@ -166,11 +166,12 @@ public:
   // Ciclo de vida do hardware e rede
   bool begin();
   bool beginOrResume();
-  bool connectNetwork(uint32_t netTimeoutMs = 60000UL);
+  bool connectNetwork(uint32_t netTimeoutMs = 60000UL, bool forceReconnect = false);
   bool disconnectNetwork();
   bool softResetModem();
   void pulsePowerKey();
   bool sleep(bool disableRF = false);
+  bool sleepKeepingNetwork(bool stopMqttService = false);
   bool wake(bool wakeRF = false);
 
   // Sessão MQTT Nativa (AT+CMQTT*)

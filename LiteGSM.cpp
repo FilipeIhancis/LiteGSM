@@ -173,7 +173,7 @@ void LiteGSM::update()
   // Nunca envia AT nem interfere enquanto o modem está em sleep
   // O update() é chamado no loop() para processar URCs passivos e checar periodicamente
   if (_isSleeping || _state == LiteGSMState::UNINITIALIZED) return;
-  
+
   // camada passiva (0 comandos AT): captura reboots e quedas imediatamente
   drainURCs();
 
@@ -240,7 +240,7 @@ bool LiteGSM::sendATExpect(const char* cmd, const char* expected, uint32_t timeo
   } else {
     _modem.sendAT(cmd);
   }
-  return (_modem.waitResponse(timeoutMs, expected) == 1);
+  return(_modem.waitResponse(timeoutMs, expected, "ERROR", "+CME ERROR:") == 1);
 }
 
 String LiteGSM::sendATQuery(const char* cmd, uint32_t timeoutMs) {
@@ -581,7 +581,7 @@ bool LiteGSM::configureSafeTcpParams()
   return okMode;
 }
 
-bool LiteGSM::connectNetwork(uint32_t netTimeoutMs)
+bool LiteGSM::connectNetwork(uint32_t netTimeoutMs, bool forceReconnect)
 {
   // Conecta à rede celular (LTE) e ativa GPRS/APN
   if (_isSleeping) {
@@ -600,6 +600,13 @@ bool LiteGSM::connectNetwork(uint32_t netTimeoutMs)
       return false;
     }
     safeDelay(_cfg.cfunStabMs);
+  }
+
+  // Se não for reconexão forçada e LTE + PDP + IP já estiverem íntegros, evita AT+NETCLOSE desnecessário da TinyGSM
+  if (!forceReconnect && checkLteRegistration() && checkPDPContext(false) && checkIP()) {
+    setState(LiteGSMState::NET_READY);
+    logf("[LiteGSM] Rede ja ativa (mantida)! IP: %s | CSQ: %d\n", _diag.localIP.c_str(), _modem.getSignalQuality());
+    return true;
   }
 
   // Aguarda registro LTE (AT+CEREG=2) e GPRS/APN ativo (AT+CGATT=1)
@@ -634,6 +641,7 @@ bool LiteGSM::connectNetwork(uint32_t netTimeoutMs)
   logf("[LiteGSM] Rede pronta! IP: %s | CSQ: %d\n", _diag.localIP.c_str(), _modem.getSignalQuality());
   return true;
 }
+
 
 bool LiteGSM::disconnectNetwork()
 {
@@ -683,6 +691,36 @@ bool LiteGSM::sleep(bool disableRF)
   return true;
 }
 
+bool LiteGSM::sleepKeepingNetwork(bool stopMqttService)
+{
+  // Desconecta apenas a sessão MQTT (sem socket TCP firmado), mantendo GPRS/LTE ativos e colocando o modem em sleep
+  if (_isSleeping) {
+    logf("[LiteGSM] Modem ja esta em Sleep.\n");
+    return true;
+  }
+  logf("[LiteGSM] Desconectando MQTT e entrando em Sleep mantendo GPRS/LTE (stopMqttService=%d)...\n", stopMqttService);
+
+  // Encerra sessão MQTT e libera o client_index 0 (fecha o socket TCP com o broker)
+  mqttDisconnect(stopMqttService);
+  safeDelay(200); // Margem para o encerramento TCP (FIN/ACK) antes de suspender a UART
+
+  // Ativa controle DTR Sleep mantendo RF (CFUN=1) e contexto PDP/LTE ativos
+  if (!sendATExpect("+CSCLK=1", "OK", 2000)) {
+    logf("[LiteGSM] ERRO: CSCLK=1 rejeitado.\n");
+    return false;
+  }
+  // Se o pino DTR estiver configurado, coloca o nível de sono e aguarda estabilização
+  if (_cfg.dtrPin >= 0) {
+    pinMode(_cfg.dtrPin, OUTPUT);
+    digitalWrite(_cfg.dtrPin, _cfg.dtrSleepLevel);
+    safeDelay(300); // Margem para o modem entrar em idle e suspender a UART
+  }
+  // Marca estado interno de sono e atualiza FSM
+  _isSleeping = true;
+  setState(LiteGSMState::SLEEPING);
+  logf("[LiteGSM] Modem em Sleep com GPRS/LTE preservados (sem socket MQTT).\n");
+  return true;
+}
 
 bool LiteGSM::wake(bool wakeRF)
 {
@@ -701,16 +739,18 @@ bool LiteGSM::wake(bool wakeRF)
 
   // Se a UART não responder, tenta resgate escalonado (ESC/Ctrl-Z, pulso SLEEP, reinicio Serial1, soft reset)
   if (!checkUART(true)) {
-    setState(LiteGSMState::RECOVERING);
-    return false;
+    if (!rescueUART()) {
+      setState(LiteGSMState::RECOVERING);
+      return false;
+    }
   }
 
   // Desativa controle DTR Sleep (CSCLK=0) para evitar que o modem volte a dormir sozinho
   sendATExpect("+CSCLK=0", "OK", 1500);
 
-  // Se o modem reiniciou sozinho enquanto estava dormindo, reconfigura base
-  if (_state == LiteGSMState::MODEM_REBOOTED) {
-    logf("[LiteGSM] Reboot durante sleep detectado -> reaplicando configuracoes.\n");
+  // Se o modem reiniciou sozinho durante o sleep ou ainda não foi inicializado no setup(), reconfigura base
+  if (_state == LiteGSMState::MODEM_REBOOTED || _state == LiteGSMState::UNINITIALIZED) {
+    logf("[LiteGSM] Modem sem configuracao base: reaplicando configuracoes.\n");
     if (!applyBaseModemSettings()) return false;
   }
 
@@ -723,9 +763,10 @@ bool LiteGSM::wake(bool wakeRF)
     safeDelay(_cfg.cfunStabMs);
   }
 
-  // Atualiza estado de rede e IP
+  // Atualiza estado de rede validando LTE + PDP + IP (evita falso positivo de IP em cache)
   _lastHealthCheckMs = millis();
-  setState(checkIP() ? LiteGSMState::NET_READY : LiteGSMState::NET_DISCONNECTED);
+  bool netOk = checkLteRegistration() && checkPDPContext(false) && checkIP();
+  setState(netOk ? LiteGSMState::NET_READY : LiteGSMState::NET_DISCONNECTED);
   return true;
 }
 
@@ -839,6 +880,7 @@ bool LiteGSM::checkSIM(uint32_t timeoutMs)
   }
   _diag.simReady = false;
   _diag.lastStatus = LiteGSMStatus::ERR_SIM_NOT_READY;
+  logf("[LiteGSM] [DIAG] SIM nao pronto! Resposta CPIN: '%s'\n", sendATQuery("+CPIN?", 2000).c_str());
   return false;
 }
 
@@ -907,13 +949,19 @@ bool LiteGSM::checkIP(String* outIp)
   String ip = _modem.getLocalIP();
   ip.trim();
 
-  if (ip.isEmpty() || ip == "0.0.0.0") {
+  // Se o IP estiver vazio ou for "0.0.0.0", tenta obter o IP via AT+CGPADDR
+  if (ip.isEmpty() || ip == "0.0.0.0")
+  {
+    // Se o contexto PDP não estiver ativo, tenta reativar automaticamente
     String res = sendATQuery("+CGPADDR=1", 2000);
     int comma = res.indexOf(',');
+
+    // Se o IP estiver presente na resposta, extrai o IP e remove aspas e quebras de linha
     if (comma >= 0) {
       ip = res.substring(comma + 1);
       ip.replace("\"", "");
       int nl = ip.indexOf('\r');
+      if (nl < 0) nl = ip.indexOf('\n');
       if (nl > 0) ip = ip.substring(0, nl);
       ip.trim();
     }
@@ -1096,6 +1144,7 @@ bool LiteGSM::mqttConnect(const char* willTopic, const char* willMsg, uint8_t wi
   LiteGSMStatus st = preFlightCheck(false, false);
   if (st != LiteGSMStatus::OK) {
     logf("[LiteGSM] MQTT Connect abortado no Pre-Flight: %s\n", statusToString(st));
+    _failCount++;
     return false;
   }
 
@@ -1217,12 +1266,18 @@ bool LiteGSM::mqttDisconnect(bool stopService)
   // Libera apenas o client_index 0 caso exista sessão isolada
   sendATExpect("+CMQTTREL=0", "OK", 2000);
 
+  /*
   // Se o serviço MQTT estiver ativo e o usuário solicitou parar, encerra o serviço
   if (stopService && _mqttServiceStarted) {
     drainURCs();
     _modem.sendAT("+CMQTTSTOP");
     _modem.waitResponse(5000UL, GF("+CMQTTSTOP:"), GF("ERROR"));
     _mqttServiceStarted = false;
+  }
+  */
+
+  if (_mqttServiceStarted) {
+    sendATExpect("+CMQTTREL=0", "OK", 2000);
   }
 
   // Atualiza estado interno e flags de diagnóstico
@@ -1464,19 +1519,27 @@ bool LiteGSM::recoverConnection()
       }
       return false;
   }
-  // Reconexão limpa apenas da sessão MQTT
+  
+  // Reconexão limpa apenas da sessão MQTT (somente se LTE e PDP ainda estiverem ativos)
   if (_failCount <= 2) {
+    if (!checkLteRegistration() || !checkPDPContext(false)) {
+      logf("[LiteGSM] [RECOVERY N1->N2] Sem LTE/PDP -> reconectando rede...\n");
+      _failCount = 3;
+      return connectNetwork(45000UL, true) && mqttConnect();
+    }
     logf("[LiteGSM] [RECOVERY N1] Reconectando sessao MQTT...\n");
     mqttDisconnect(false);
     return mqttConnect();
   }
+
   // Reinicia serviço MQTT (CMQTTSTOP) + recicla PDP/GPRS
   if (_failCount <= 4) {
     logf("[LiteGSM] [RECOVERY N2] Reciclando servico MQTT e contexto PDP...\n");
     disconnectNetwork();
     safeDelay(2000);
-    return connectNetwork(45000UL) && mqttConnect();
+    return connectNetwork(45000UL, true) && mqttConnect();
   }
+  
   // Ciclo suave de RF usando CFUN=4 (Modo Avião mantém SIM ativo!)
   if (_failCount <= 6) {
     logf("[LiteGSM] [RECOVERY N3] Ciclo suave de radio (CFUN=4 -> CFUN=1)...\n");
@@ -1485,8 +1548,9 @@ bool LiteGSM::recoverConnection()
     safeDelay(2000);
     sendATExpect("+CFUN=1", "OK", 10000);
     safeDelay(_cfg.cfunStabMs);
-    return connectNetwork(60000UL) && mqttConnect();
+    return connectNetwork(60000UL, true) && mqttConnect();
   }
+
   // Reset completo
   logf("[LiteGSM] [RECOVERY N4] Falha persistente -> Reset total do modem.\n");
   _failCount = 0;
