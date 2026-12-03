@@ -4,6 +4,7 @@
 ****************************************************************************/
 
 #include "LiteGSM.h"
+#include <ctype.h>
 #include <stdarg.h>
 
 #if defined(ESP32)
@@ -22,8 +23,11 @@
 
 #endif
 
-LiteGSM::LiteGSM(Stream& atSerial)
-  : _serialAT(atSerial), _modem(atSerial) {}
+
+// construtor da classe
+LiteGSM::LiteGSM(Stream& atSerial) : _serialAT(atSerial) {}
+
+
 
 void LiteGSM::attachHardwareSerial(HardwareSerial* hwSerial, uint32_t baud) {
   _hwSerial = hwSerial;
@@ -374,18 +378,76 @@ bool LiteGSM::sendATExpect(const char* cmd, const char* expected, uint32_t timeo
   if (!cmd || cmd[0] == '\0') {
     _serialAT.print("AT\r\n");
   } else {
-    _modem.sendAT(cmd);
+    sendATRaw(cmd);
   }
   return (waitResponseSafe(timeoutMs, nullptr, expected, "ERROR", "+CME ERROR:") == 1);
 }
 
 String LiteGSM::sendATQuery(const char* cmd, uint32_t timeoutMs) {
   drainURCs();
-  _modem.sendAT(cmd);
+  sendATRaw(cmd);
   String res;
   waitResponseSafe(timeoutMs, &res, "OK", "ERROR", "+CME ERROR:");
   res.trim();
   return res;
+}
+
+void LiteGSM::sendATRaw(const char* cmd)
+{
+  // Envia comando AT diretamente pela UART (substitui _modem.sendAT da TinyGSM)
+  _serialAT.print("AT");
+  if (cmd && cmd[0] != '\0') {
+    _serialAT.print(cmd);
+  }
+  _serialAT.print("\r\n");
+}
+
+int LiteGSM::getSignalQuality()
+{
+  // Consulta intensidade de sinal (AT+CSQ -> +CSQ: <rssi>,<ber>)
+  String res = sendATQuery("+CSQ", 2000);
+  int idx = res.indexOf("+CSQ:");
+  if (idx < 0) return 99;
+
+  int comma = res.indexOf(',', idx);
+  String rssiStr = (comma > idx) ? res.substring(idx + 5, comma) : res.substring(idx + 5);
+  rssiStr.trim();
+  if (rssiStr.isEmpty() || !isdigit((unsigned char)rssiStr[0])) return 99;
+
+  int csq = rssiStr.toInt();
+  return (csq >= 0 && csq <= 31) ? csq : 99;
+}
+
+String LiteGSM::getLocalIP()
+{
+  // Consulta o IP atribuído ao contexto PDP 1 (+CGPADDR=1), com fallback para +IPADDR
+  auto extractIp = [](const String& raw, const char* prefix, bool afterComma) -> String
+  {
+    int idx = raw.indexOf(prefix);
+    if (idx < 0) return "";
+    String sub = raw.substring(idx + strlen(prefix));
+    int nl = sub.indexOf('\r');
+    if (nl < 0) nl = sub.indexOf('\n');
+    if (nl >= 0) sub = sub.substring(0, nl);
+    if (afterComma) {
+      int comma = sub.indexOf(',');
+      if (comma < 0) return "";
+      sub = sub.substring(comma + 1);
+      // Em redes dual-stack (IPv4v6), descarta endereço IPv6 após a segunda vírgula
+      int comma2 = sub.indexOf(',');
+      if (comma2 >= 0) sub = sub.substring(0, comma2);
+    }
+    sub.replace("\"", "");
+    sub.trim();
+    return sub;
+  };
+
+  String ip = extractIp(sendATQuery("+CGPADDR=1", 2000), "+CGPADDR:", true);
+  
+  if (ip.isEmpty() || ip == "0.0.0.0" || ip.indexOf('.') < 0) {
+    ip = extractIp(sendATQuery("+IPADDR", 2000), "+IPADDR:", false);
+  }
+  return ip;
 }
 
 
@@ -619,10 +681,6 @@ bool LiteGSM::applyBaseModemSettings()
   _diag.lastStatus   = LiteGSMStatus::OK;
   setState(LiteGSMState::NET_DISCONNECTED);
   return true;
-
-  _baseConfigApplied = true;
-  setState(LiteGSMState::NET_DISCONNECTED);
-  return true;
 }
 
 
@@ -687,7 +745,7 @@ bool LiteGSM::begin()
   }
 
   logf("[LiteGSM] Modem pronto | ClientID: %s\n", _resolvedClientId.c_str());
-  _expectingReboot = true;
+  _expectingReboot = false;
   return true;
 }
 
@@ -808,7 +866,7 @@ bool LiteGSM::connectNetwork(uint32_t netTimeoutMs, bool forceReconnect)
   // Se não for reconexão forçada e LTE + PDP + IP já estiverem íntegros, evita AT+NETCLOSE desnecessário da TinyGSM
   if (!forceReconnect && checkLteRegistration() && checkPDPContext(false) && checkIP()) {
     setState(LiteGSMState::NET_READY);
-    logf("[LiteGSM] Rede ja ativa (mantida)! IP: %s | CSQ: %d\n", _diag.localIP.c_str(), _modem.getSignalQuality());
+    logf("[LiteGSM] Rede ja ativa (mantida)! IP: %s | CSQ: %d\n", _diag.localIP.c_str(), getSignalQuality());
     return true;
   }
 
@@ -833,7 +891,7 @@ bool LiteGSM::connectNetwork(uint32_t netTimeoutMs, bool forceReconnect)
   // Fecha rede anterior se estiver aberta (garante CIPSENDMODE=1 aceito antes do +NETOPEN)
   if (forceReconnect || checkNetOpen()) {
     drainURCs();
-    _modem.sendAT("+NETCLOSE");
+    sendATRaw("+NETCLOSE");
     waitResponseSafe(15000UL, nullptr, "+NETCLOSE:", "ERROR", "+CME ERROR:");
   }
 
@@ -861,7 +919,7 @@ bool LiteGSM::connectNetwork(uint32_t netTimeoutMs, bool forceReconnect)
   }
 
   drainURCs();
-  _modem.sendAT("+NETOPEN");
+  sendATRaw("+NETOPEN");
   int8_t rNet = waitResponseSafe(30000UL, nullptr, "+NETOPEN: 0", "ERROR", "+CME ERROR:");
   if (rNet != 1 && !checkNetOpen()) {
     _diag.lastStatus = LiteGSMStatus::ERR_NET_CLOSED;
@@ -881,7 +939,7 @@ bool LiteGSM::connectNetwork(uint32_t netTimeoutMs, bool forceReconnect)
   }
   // Atualiza estado interno e FSM
   setState(LiteGSMState::NET_READY);
-  logf("[LiteGSM] Rede pronta! IP: %s | CSQ: %d\n", _diag.localIP.c_str(), _modem.getSignalQuality());
+  logf("[LiteGSM] Rede pronta! IP: %s | CSQ: %d\n", _diag.localIP.c_str(), getSignalQuality());
   return true;
 }
 
@@ -892,7 +950,7 @@ bool LiteGSM::disconnectNetwork()
   mqttDisconnect(true);   // Aqui sim encerra serviço MQTT
   setState(LiteGSMState::NET_DISCONNECTED);
   drainURCs();
-  _modem.sendAT("+NETCLOSE");
+  sendATRaw("+NETCLOSE");
   return (waitResponseSafe(15000UL, nullptr, "+NETCLOSE: 0", "ERROR", "+CME ERROR:") == 1);
 }
 
@@ -914,7 +972,7 @@ bool LiteGSM::sleep(bool disableRF)
   // Desliga o rádio (CFUN=4) se solicitado
   if (disableRF) {
     drainURCs();
-    _modem.sendAT("+NETCLOSE");
+    sendATRaw("+NETCLOSE");
     waitResponseSafe(10000UL, nullptr, "+NETCLOSE:", "ERROR", "+CME ERROR:");
     safeDelay(400);
     if (!sendATExpect("+CFUN=4", "OK", 4000)) {
@@ -1146,7 +1204,7 @@ bool LiteGSM::checkSIM(uint32_t timeoutMs)
 bool LiteGSM::checkSignal(int* outCsq)
 {
   // essa funcao verifica se o sinal do modem é suficiente para operar (CSQ >= minCsq)
-  int csq = _modem.getSignalQuality();
+  int csq = getSignalQuality();
   _diag.csq = csq;
 
   if (outCsq) *outCsq = csq;
@@ -1205,7 +1263,7 @@ bool LiteGSM::checkPDPContext(bool autoReactivate)
 bool LiteGSM::checkIP(String* outIp)
 {
   // verifica se o ip atribuido pela operadora é valido (priv)
-  String ip = _modem.getLocalIP();
+  String ip = getLocalIP();
   ip.trim();
 
   // Se o IP estiver vazio ou for "0.0.0.0", tenta obter o IP via AT+CGPADDR
@@ -1355,7 +1413,7 @@ bool LiteGSM::startMqttServiceClean()
   }
   // Se o serviço MQTT não estiver iniciado, inicia-o (ou reinicia caso esteja travado)
   drainURCs();
-  _modem.sendAT("+CMQTTSTART");
+  sendATRaw("+CMQTTSTART");
   String resp;
   int8_t r = waitResponseSafe(12000UL, &resp, "+CMQTTSTART:", "ERROR", "+CME ERROR:");
 
@@ -1486,7 +1544,7 @@ bool LiteGSM::mqttConnect(const char* willTopic, const char* willMsg, uint8_t wi
 
   // Limpa URCs pendentes antes de enviar o comando
   drainURCs();
-  _modem.sendAT(cmd);
+  sendATRaw(cmd);
 
   // Aguardando resposta do modem (30s) com WDT e escuta de URC ativos
   String resp;
@@ -1528,7 +1586,7 @@ bool LiteGSM::mqttDisconnect(bool stopService)
   // Se não estiver conectado, não precisa desconectar
   if (isMqttReallyConnected()) {
     drainURCs();
-    _modem.sendAT("+CMQTTDISC=0,10");
+    sendATRaw("+CMQTTDISC=0,10");
     waitResponseSafe(10000UL, nullptr, "+CMQTTDISC:", "ERROR", "+CME ERROR:");
   }
 
@@ -1540,7 +1598,7 @@ bool LiteGSM::mqttDisconnect(bool stopService)
   // Encerra serviço MQTT somente quando explicitamente solicitado (ex.: Recuperacao N2/N3)
   if (stopService && _mqttServiceStarted) {
     drainURCs();
-    _modem.sendAT("+CMQTTSTOP");
+    sendATRaw("+CMQTTSTOP");
     waitResponseSafe(5000UL, nullptr, "+CMQTTSTOP:", "ERROR", "+CME ERROR:");
     _mqttServiceStarted = false;
   }
@@ -1642,7 +1700,7 @@ bool LiteGSM::publishQoS1(const char* topic, const char* payload, size_t len, bo
 
   // Limpa URCs pendentes e aguarda PUBACK com proteção de WDT e URC
   drainURCs();
-  _modem.sendAT(cmd);
+  sendATRaw(cmd);
   String resp;
   int8_t r = waitResponseSafe((uint32_t)(timeoutS + 5) * 1000UL, &resp, "+CMQTTPUB:", "ERROR", "+CME ERROR:");
 
@@ -1859,7 +1917,7 @@ void LiteGSM::printDiagnostics(uint8_t tcpMux)
   _dbg->printf("FSM State   : %s | Sleeping: %d | Reboots: %u\n", stateToString(_state), _isSleeping, _diag.unexpectedReboots);
   _dbg->println("CFUN        : " + sendATQuery("+CFUN?"));                                    // Radio Functionality
   _dbg->println("CPIN        : " + sendATQuery("+CPIN?"));                                    // SIM PIN Status
-  _dbg->println("CSQ         : " + String(_modem.getSignalQuality()));                        // RSSI/BER
+  _dbg->println("CSQ         : " + String(getSignalQuality()));                        // RSSI/BER
   _dbg->println("CEREG       : " + sendATQuery("+CEREG?"));                                   // LTE Registration
   _dbg->println("CGACT       : " + sendATQuery("+CGACT?"));                                   // PDP Context
   _dbg->println("CGPADDR     : " + sendATQuery("+CGPADDR=1"));                                // IP Address

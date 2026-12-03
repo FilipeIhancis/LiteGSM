@@ -13,6 +13,10 @@
   #include <esp_sleep.h>
 #endif
 
+/*
+
+// TESTE SEM UTILIZAR A TINYGSM
+
 // IMPORTANTE: Buffer RX DEVE ser definido ANTES do primeiro include da TinyGSM
 #ifndef TINY_GSM_RX_BUFFER
   #define TINY_GSM_RX_BUFFER 1024
@@ -28,6 +32,7 @@
 #endif
 
 #include <TinyGsmClient.h>
+*/
 
 // Definições
 #define TCP_MTU             1500
@@ -218,10 +223,13 @@ public:
   uint32_t    getRtcBootCount() const;
 
   // Diagnóstico e utilitários
-  void   printDiagnostics(uint8_t tcpMux = 0);
-  String sendATQuery(const char* cmd, uint32_t timeoutMs = 3000UL);
-  bool   sendATExpect(const char* cmd, const char* expected = "OK", uint32_t timeoutMs = 2000UL);
-  String getModemTime();
+  void    printDiagnostics(uint8_t tcpMux = 0);
+  void    sendATRaw( const char* cmd );   // envio à uart
+  String  sendATQuery(const char* cmd, uint32_t timeoutMs = 3000UL);
+  bool    sendATExpect(const char* cmd, const char* expected = "OK", uint32_t timeoutMs = 2000UL);
+  String  getModemTime();
+  int     getSignalQuality();
+  String  getLocalIP();
 
   const LiteGSMDiag& getLastDiag() const          { return _diag; }
   LiteGSMState       getState() const             { return _state; }
@@ -232,7 +240,7 @@ public:
   static const char* statusToString(LiteGSMStatus st);
   static const char* stateToString(LiteGSMState st);
 
-  TinyGsm& rawModem() { return _modem; }
+  //TinyGsm& rawModem() { return _modem; }
 
   bool rescueUART();
   void attachHardwareSerial(HardwareSerial* hwSerial, uint32_t baud = 115200);
@@ -240,7 +248,7 @@ public:
 private:
 
   Stream&         _serialAT;
-  TinyGsm         _modem;
+  //TinyGsm         _modem;
   LiteGSMConfig   _cfg;
   LiteGSMDiag     _diag;
   Stream*         _dbg        = &Serial;
