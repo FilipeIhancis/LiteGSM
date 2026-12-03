@@ -107,21 +107,17 @@ void loop()
         }
 
         // renegocia APN/GPRS se a rede tiver caído durante o sleep
-        if (gsm.getState() != LiteGSMState::NET_READY && gsm.getState() != LiteGSMState::MQTT_READY) {
-            gsm.connectNetwork();
-        }
+        if (!gsm.isNetReady())   gsm.connectNetwork();
 
         // abre mqtt 
-        if (gsm.getState() == LiteGSMState::NET_READY) {
-            gsm.mqttConnect();
-        }
+        if (!gsm.isMqttReady())  gsm.mqttConnect();
 
         // publica em qos1
-        if (gsm.getState() == LiteGSMState::MQTT_READY)
+        if (gsm.isMqttReady())
         {
             // Criptografa o payload JSON antes de publicar
-            //String json = "{\"id\":\"E01\",\"sens\":{\"temp_C\":23.5,\"umidade_perc\":62}}";
-            String json = FPSTR(JSON_TESTE_ACCEL_GRANDE);
+            String json = "{\"id\":\"E01\",\"sens\":{\"temp_C\":23.5,\"umidade_perc\":62}}";
+            //String json = FPSTR(JSON_TESTE_ACCEL_GRANDE);
             String criptografado = crypto.encryptString(json);
 
             // Publica o payload criptografado em QoS 1 (espera PUBACK do broker)

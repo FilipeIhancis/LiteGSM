@@ -112,8 +112,30 @@ void LiteGSM::processUrcLine(const char* line)
     return;
   }
 
+  /*
   // reboot inesperado do A7670
   if (strcmp(line, "RDY") == 0 || strstr(line, "*ATREADY:") != nullptr) {
+    _diag.unexpectedReboots++;
+    _mqttServiceStarted = false;
+    _baseConfigApplied  = false;
+    _diag.mqttConnected = false;
+    _diag.lastStatus    = LiteGSMStatus::ERR_MODEM_REBOOTED;
+    _rebootDetectedMs   = millis();
+    _lastRecoveryTryMs  = _rebootDetectedMs; // Respeita janela de boot antes do 1º AT
+    setState(LiteGSMState::MODEM_REBOOTED);
+    logf("[LiteGSM] [URC CRITICO] Modem reiniciou sozinho (URC='%s' | total=%u)!\n", line, _diag.unexpectedReboots);
+    return;
+  }
+  */
+
+  // reboot inesperado do A7670
+  if (strcmp(line, "RDY") == 0 || strstr(line, "*ATREADY:") != nullptr) {
+    // Durante boot inicial (UNINITIALIZED) ou reset intencional (CRESET/PWRKEY), RDY/*ATREADY é esperado
+    if (_state == LiteGSMState::UNINITIALIZED || _expectingReboot) {
+      logf("[LiteGSM] [URC INFO] Boot esperado do modem (%s)\n", line);
+      return;
+    }
+
     _diag.unexpectedReboots++;
     _mqttServiceStarted = false;
     _baseConfigApplied  = false;
@@ -128,6 +150,7 @@ void LiteGSM::processUrcLine(const char* line)
 
   // alertas de tensão/temperatura do PMU do A7670
   /*
+  // NAO ESTA FUNCIONANDO!!!
   if (strstr(line, "UNDER-VOLTAGE") != nullptr || strstr(line, "OVER-VOLTAGE") != nullptr) {
     _diag.lastStatus = LiteGSMStatus::ERR_LOW_VOLTAGE;
     logf("[LiteGSM] [URC ENERGIA] %s\n", line);
@@ -500,6 +523,9 @@ void LiteGSM::pulsePowerKey()
     softResetModem();
     return;
   }
+
+  _expectingReboot    = true;
+
   // Pulso de 300ms no PWRKEY (nível alto) seguido de 1s de espera
   logf("[LiteGSM] Pulsando PWRKEY (GPIO %d)...\n", _cfg.pwrKeyPin);
   pinMode(_cfg.pwrKeyPin, OUTPUT);
@@ -509,6 +535,9 @@ void LiteGSM::pulsePowerKey()
   safeDelay(_cfg.pwrPulseMs);
   digitalWrite(_cfg.pwrKeyPin, HIGH);
   safeDelay(_cfg.bootStabMs);
+
+  drainURCs();
+  _expectingReboot = false;
 
   // zera flags
   _mqttServiceStarted = false;
@@ -524,6 +553,7 @@ bool LiteGSM::softResetModem()
   _mqttServiceStarted = false;
   _diag.mqttConnected = false;
   _isSleeping         = false;
+  _expectingReboot    = true;
   _baseConfigApplied  = false;
 
   if (_cfg.dtrPin >= 0) {
@@ -535,16 +565,22 @@ bool LiteGSM::softResetModem()
 
   // Aguarda o modem reiniciar e responder com "OK" (timeout de 25s)
   uint32_t start = millis();
+
   safeDelay(3000); // Aguarda o módulo realmente cair antes de testar AT
+
   while ((uint32_t)(millis() - start) < 25000UL) {
     safeDelay(1000);
     if (sendATExpect("", "OK", 1000)) {
       logf("[LiteGSM] Modem reiniciado apos AT+CRESET.\n");
       safeDelay(1500); // Estabilização interna pós-boot
+
+      drainURCs();
+      _expectingReboot = false;
       return applyBaseModemSettings();
     }
   }
   logf("[LiteGSM] ERRO: Modem nao respondeu apos AT+CRESET.\n");
+  _expectingReboot = false;
   return false;
 }
 
@@ -573,6 +609,17 @@ bool LiteGSM::applyBaseModemSettings()
     _diag.lastStatus = LiteGSMStatus::ERR_SIM_NOT_READY;
     return false;
   }
+
+  // aplica cipsendmode=1 enquanto pilha netopen ainda está fechada
+  if (sendATQuery("+NETOPEN?", 2000).indexOf("+NETOPEN: 1") < 0) {
+    configureSafeTcpParams();
+  }
+
+  _baseConfigApplied = true;
+  _diag.lastStatus   = LiteGSMStatus::OK;
+  setState(LiteGSMState::NET_DISCONNECTED);
+  return true;
+
   _baseConfigApplied = true;
   setState(LiteGSMState::NET_DISCONNECTED);
   return true;
@@ -594,7 +641,9 @@ bool LiteGSM::begin()
     _resolvedClientId = buildDefaultClientId();
   }
 
+  // atualiza flags inicializacao
   _isSleeping         = false;
+  _expectingReboot    = true;
   _baseConfigApplied  = false;
   _mqttServiceStarted = false;
   _diag.mqttConnected = false;
@@ -627,15 +676,18 @@ bool LiteGSM::begin()
   if (!synced) {
     _diag.lastStatus = LiteGSMStatus::ERR_UART_NO_RESPONSE;
     logf("[LiteGSM] FALHA CRITICA: UART inacessivel.\n");
+    _expectingReboot = false;
     return false;
   }
 
   // Aplica configurações básicas (evita duplicar se softResetModem dentro de rescueUART já aplicou)
   if (!_baseConfigApplied && !applyBaseModemSettings()) {
+    _expectingReboot = false;
     return false;
   }
 
   logf("[LiteGSM] Modem pronto | ClientID: %s\n", _resolvedClientId.c_str());
+  _expectingReboot = true;
   return true;
 }
 
@@ -1804,7 +1856,6 @@ void LiteGSM::printDiagnostics(uint8_t tcpMux)
   if (!_dbg) return;
 
   _dbg->println(F("\n[LiteGSM DIAGNOSTICO]"));
-
   _dbg->printf("FSM State   : %s | Sleeping: %d | Reboots: %u\n", stateToString(_state), _isSleeping, _diag.unexpectedReboots);
   _dbg->println("CFUN        : " + sendATQuery("+CFUN?"));                                    // Radio Functionality
   _dbg->println("CPIN        : " + sendATQuery("+CPIN?"));                                    // SIM PIN Status
@@ -1817,13 +1868,13 @@ void LiteGSM::printDiagnostics(uint8_t tcpMux)
   _dbg->println("CSCLK/CPSMS : " + sendATQuery("+CSCLK?") + " | " + sendATQuery("+CPSMS?"));  // Sleep Mode
   _dbg->println("CCLK (RTC)  : " + sendATQuery("+CCLK?"));
 
+  // preserva diag.laststatus para que impressao de diag seja correta na prox leitura
+  LiteGSMStatus savedStatus = _diag.lastStatus;
   if (checkNetOpen() && checkTcpSocketOpen(tcpMux)) {
     checkTcpAckBuffer(tcpMux, 0xFFFFFFFF);
-    _dbg->printf("TCP AckBuf  : sent=%lu ack=%lu unacked=%lu\n",
-                 (unsigned long)_diag.tcpSentBytes,
-                 (unsigned long)_diag.tcpAckBytes,
-                 (unsigned long)_diag.tcpUnackedBytes);
+    _dbg->printf("TCP AckBuf  : sent=%lu ack=%lu unacked=%lu\n", (unsigned long)_diag.tcpSentBytes, (unsigned long)_diag.tcpAckBytes, (unsigned long)_diag.tcpUnackedBytes);
   }
+  _diag.lastStatus = savedStatus;
 
   #if defined(ESP32)
     _dbg->printf("ESP32 Heap  : %u bytes livres\n", ESP.getFreeHeap());

@@ -34,7 +34,7 @@
 #define ATTEMPTS_SYNC_UART  3
 
 // Estados da Máquina de Estados (FSM) gerenciada pelo gsm.update()
-enum class LiteGSMState : uint8_t {
+enum LiteGSMState : uint8_t {
   UNINITIALIZED = 0,
   SLEEPING,
   MODEM_REBOOTED,       // Detectado via URC RDY / *ATREADY / PB DONE
@@ -183,11 +183,12 @@ public:
   //bool publishQoS1(const char* topic, const String& payload, bool retain = false);
   bool publishQoS1(const char* topic, const char* payload, size_t len, bool retain = false, bool skipPreFlight = false);
   bool publishQoS1(const char* topic, const String& payload, bool retain = false, bool skipPreFlight = false);
-
-
   bool publishSmart(const char* topic, const String& payload, size_t maxChunkOverride = 0);
 
-  
+  // ver net/mqtt
+  bool isNetReady()  const { return _state == NET_READY || _state == MQTT_READY; }
+  bool isMqttReady() const { return _state == MQTT_READY; }
+
   // camada para ver. de falsos positivos
   bool checkUART(bool attemptSync = true);
   bool checkRadioCFUN();
@@ -254,6 +255,7 @@ private:
   bool            _isSleeping         = false;
   bool            _mqttServiceStarted = false;
   bool            _baseConfigApplied  = false;
+  bool            _expectingReboot    = false;
   uint32_t        _rebootDetectedMs   = 0;
 
   uint8_t         _uartFails          = 0;
