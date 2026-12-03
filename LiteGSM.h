@@ -73,8 +73,9 @@ struct LiteGSMConfig
   // Pinos (-1 desabilita controle por GPIO)
   int8_t  pwrKeyPin       = -1;         // -1 = PWRKEY aterrado (usa AT+CRESET)
   int8_t  dtrPin          = 5;          // Pino SLEEP/DTR (-1 se não usado)
-  // Datasheet SIMCom A7670 (AT+CSCLK=1): DTR HIGH = Sleep | DTR LOW = Wake
-  // Só inverta se a sua breakout board BK-A7670 possuir transistor inversor no pino SLEEP!
+  
+  // Padrão configurado para breakout BK-A7670 (transistor Q4 inverte o pino SLEEP/DTR):
+  // LOW = Sleep | HIGH = Wake. Inverta para HIGH/LOW se usar módulo A7670 nu (sem inversor).
   uint8_t dtrSleepLevel   = LOW;
   uint8_t dtrWakeLevel    = HIGH;
 
@@ -178,10 +179,15 @@ public:
   bool isMqttReallyConnected();
 
   // Publicação QoS 1 e fragmentação inteligente
-  bool publishQoS1(const char* topic, const char* payload, size_t len, bool retain = false);
-  bool publishQoS1(const char* topic, const String& payload, bool retain = false);
+  //bool publishQoS1(const char* topic, const char* payload, size_t len, bool retain = false);
+  //bool publishQoS1(const char* topic, const String& payload, bool retain = false);
+  bool publishQoS1(const char* topic, const char* payload, size_t len, bool retain = false, bool skipPreFlight = false);
+  bool publishQoS1(const char* topic, const String& payload, bool retain = false, bool skipPreFlight = false);
+
+
   bool publishSmart(const char* topic, const String& payload, size_t maxChunkOverride = 0);
 
+  
   // camada para ver. de falsos positivos
   bool checkUART(bool attemptSync = true);
   bool checkRadioCFUN();
@@ -247,6 +253,8 @@ private:
   bool            _holdsReleased      = false;
   bool            _isSleeping         = false;
   bool            _mqttServiceStarted = false;
+  bool            _baseConfigApplied  = false;
+  uint32_t        _rebootDetectedMs   = 0;
 
   uint8_t         _uartFails          = 0;
   uint16_t        _failCount          = 0;
@@ -263,6 +271,12 @@ private:
 
   String          _resolvedClientId;
   static constexpr uint8_t MQTT_IDX   = 0;
+
+  int8_t waitResponseSafe(uint32_t timeoutMs,
+                          String* outData = nullptr,
+                          const char* r1 = "OK",
+                          const char* r2 = "ERROR",
+                          const char* r3 = "+CME ERROR:");
 
   void safeDelay(uint32_t ms);
   void drainURCs();

@@ -71,7 +71,8 @@ void LiteGSM::safeDelay(uint32_t ms)
   }
 }
 
-void LiteGSM::logf(const char* fmt, ...) {
+void LiteGSM::logf(const char* fmt, ...)
+{
   // funcao responsavel por logar mensagens de debug formatadas para o stream de debug configurado
   if (!_debugMode || !_dbg) return;
   char buf[256];
@@ -82,7 +83,8 @@ void LiteGSM::logf(const char* fmt, ...) {
   _dbg->print(buf);
 }
 
-String LiteGSM::buildDefaultClientId() {
+String LiteGSM::buildDefaultClientId()
+{
   // Gera um clientId determinístico baseado no MAC do ESP32 (ou um genérico)
   #if defined(ESP32)
     uint64_t mac = ESP.getEfuseMac();
@@ -110,12 +112,15 @@ void LiteGSM::processUrcLine(const char* line)
     return;
   }
 
-  //reboot  inesperado do A7670
+  // reboot inesperado do A7670
   if (strcmp(line, "RDY") == 0 || strstr(line, "*ATREADY:") != nullptr) {
     _diag.unexpectedReboots++;
     _mqttServiceStarted = false;
+    _baseConfigApplied  = false;
     _diag.mqttConnected = false;
     _diag.lastStatus    = LiteGSMStatus::ERR_MODEM_REBOOTED;
+    _rebootDetectedMs   = millis();
+    _lastRecoveryTryMs  = _rebootDetectedMs; // Respeita janela de boot antes do 1º AT
     setState(LiteGSMState::MODEM_REBOOTED);
     logf("[LiteGSM] [URC CRITICO] Modem reiniciou sozinho (URC='%s' | total=%u)!\n", line, _diag.unexpectedReboots);
     return;
@@ -173,44 +178,56 @@ void LiteGSM::drainURCs()
   }
 }
 
+
 void LiteGSM::update()
 {
   // Nunca envia AT nem interfere enquanto o modem está em sleep
   // O update() é chamado no loop() para processar URCs passivos e checar periodicamente
-  if (_isSleeping || _state == LiteGSMState::UNINITIALIZED) return;
+  if (_isSleeping) return;
+  if (_state == LiteGSMState::UNINITIALIZED && !_cfg.autoRecoverInUpdate) return;
 
-  // camada passiva (0 comandos AT): captura reboots e quedas imediatamente
-  drainURCs();
+  // 1. Camada passiva (0 comandos AT): captura reboots e quedas imediatamente
+  if (_state != LiteGSMState::UNINITIALIZED) {
+    drainURCs();
+  }
 
   uint32_t now = millis();
 
-  // recuperação automática controlada por backoff (evita rajadas de AT)
+  // 2. Recuperação automática controlada por backoff (evita rajadas de AT)
   if (_cfg.autoRecoverInUpdate &&
-      (_state == LiteGSMState::MODEM_REBOOTED ||
+      (_state == LiteGSMState::UNINITIALIZED ||
+       _state == LiteGSMState::MODEM_REBOOTED ||
        _state == LiteGSMState::NET_DISCONNECTED ||
        _state == LiteGSMState::RECOVERING))
   {
-    // Backoff exponencial limitado a 60s para não travar nem estressar o A7670
-    if ((uint32_t)(now - _lastRecoveryTryMs) >= _recoveryBackoffMs)
+    // Após RDY, aguarda no mínimo bootStabMs antes de enviar o 1º AT
+    uint32_t waitWindowMs = (_state == LiteGSMState::MODEM_REBOOTED && _cfg.bootStabMs > _recoveryBackoffMs)
+                            ? _cfg.bootStabMs
+                            : _recoveryBackoffMs;
+
+    if ((uint32_t)(now - _lastRecoveryTryMs) >= waitWindowMs)
     {
       _lastRecoveryTryMs = now;
-      logf("[LiteGSM] [UPDATE] Executando recuperacao controlada (estado=%s, backoff=%lus)...\n", stateToString(_state), _recoveryBackoffMs / 1000UL);
+      logf("[LiteGSM] [UPDATE] Executando recuperacao controlada (estado=%s, espera=%lus)...\n",
+           stateToString(_state), waitWindowMs / 1000UL);
 
-      // Se o modem reiniciou sozinho, aplica configurações básicas e reconecta a rede. Caso contrário, tenta recuperar a conexão.
       bool ok = false;
-      if (_state == LiteGSMState::MODEM_REBOOTED) {
-        ok = applyBaseModemSettings() && connectNetwork(30000UL);
+      if (_state == LiteGSMState::UNINITIALIZED) {
+        ok = begin() && connectNetwork(30000UL) && mqttConnect();
+      } else if (_state == LiteGSMState::MODEM_REBOOTED) {
+        ok = applyBaseModemSettings() && connectNetwork(30000UL) && mqttConnect();
       } else {
         ok = recoverConnection();
       }
 
-      // Se a recuperação falhar, o backoff será dobrado na próxima iteração (até 60s)
+      // Se a recuperação falhar, o backoff dobra na próxima iteração (até 60s)
       if (ok) {
-        _recoveryBackoffMs = 5000UL; // Reseta backoff ao estabilizar
+        _recoveryBackoffMs = 5000UL;
       } else {
-        // Backoff exponencial limitado a 60s para não travar nem estressar o A7670
         _recoveryBackoffMs = min(_recoveryBackoffMs * 2UL, 60000UL);
-        setState(LiteGSMState::RECOVERING);
+        if (_state != LiteGSMState::UNINITIALIZED) {
+          setState(LiteGSMState::RECOVERING);
+        }
       }
     }
     return;
@@ -226,7 +243,7 @@ void LiteGSM::update()
       return;
     }
 
-    if (!checkLteRegistration()) {
+    if (!checkLteRegistration() || !checkPDPContext(false) || !checkIP()) {
       setState(LiteGSMState::NET_DISCONNECTED);
       return;
     }
@@ -238,6 +255,97 @@ void LiteGSM::update()
 }
 
 
+int8_t LiteGSM::waitResponseSafe(uint32_t timeoutMs, String* outData, const char* r1, const char* r2, const char* r3)
+{
+  if (outData) *outData = "";
+
+  char lineBuf[256];
+  size_t pos = 0;
+  uint16_t rebootsBefore = _diag.unexpectedReboots;
+  uint32_t start = millis();
+
+  auto matchToken = [](const char* line, const char* token) -> bool {
+    if (!token || token[0] == '\0') return false;
+    if (strcmp(token, "OK") == 0 || strcmp(token, "ERROR") == 0) {
+      return (strcmp(line, token) == 0);
+    }
+    return (strstr(line, token) != nullptr);
+  };
+
+  while ((uint32_t)(millis() - start) < timeoutMs)
+  {
+    if (_wdtCb) _wdtCb();
+
+    while (_serialAT.available())
+    {
+      char c = (char)_serialAT.read();
+      if (c == '\0' || c == '\r') continue;
+
+      // Prompt interativo '>' (CMQTTTOPIC/PAYLOAD/CIPSEND) não termina com '\n' no A7670
+      if (r1 && strcmp(r1, ">") == 0 && c == '>') {
+        safeDelay(2);
+        if (_serialAT.available() && _serialAT.peek() == ' ') {
+          _serialAT.read();
+        }
+        return 1;
+      }
+
+      if (c == '\n') {
+        if (pos == 0) continue;
+        lineBuf[pos] = '\0';
+        pos = 0;
+
+        if (matchToken(lineBuf, r1)) {
+          if (outData && strcmp(r1, "OK") != 0) {
+            if (outData->length() > 0) *outData += '\n';
+            *outData += lineBuf;
+          }
+          return 1;
+        }
+        if (matchToken(lineBuf, r2)) {
+          if (outData) {
+            if (outData->length() > 0) *outData += '\n';
+            *outData += lineBuf;
+          }
+          return 2;
+        }
+        if (matchToken(lineBuf, r3)) {
+          if (outData) {
+            if (outData->length() > 0) *outData += '\n';
+            *outData += lineBuf;
+          }
+          return 3;
+        }
+
+        // Linha intermediária: alimenta o parser passivo de URCs em tempo real
+        processUrcLine(lineBuf);
+
+        // Se o modem reiniciou (RDY) durante a espera, aborta sem desperdiçar o timeout
+        if (_diag.unexpectedReboots != rebootsBefore) {
+          return -1;
+        }
+
+        if (outData) {
+          if (outData->length() > 0) *outData += '\n';
+          *outData += lineBuf;
+        }
+      } else if (pos < sizeof(lineBuf) - 1) {
+        lineBuf[pos++] = c;
+      } else {
+        pos = 0; // Proteção contra linha corrompida/overflow
+      }
+    }
+
+    #if defined(ESP32)
+      vTaskDelay(pdMS_TO_TICKS(1));
+    #else
+      yield();
+    #endif
+  }
+
+  return 0; // Timeout
+}
+
 bool LiteGSM::sendATExpect(const char* cmd, const char* expected, uint32_t timeoutMs) {
   drainURCs();
   if (!cmd || cmd[0] == '\0') {
@@ -245,17 +353,18 @@ bool LiteGSM::sendATExpect(const char* cmd, const char* expected, uint32_t timeo
   } else {
     _modem.sendAT(cmd);
   }
-  return(_modem.waitResponse(timeoutMs, expected, "ERROR", "+CME ERROR:") == 1);
+  return (waitResponseSafe(timeoutMs, nullptr, expected, "ERROR", "+CME ERROR:") == 1);
 }
 
 String LiteGSM::sendATQuery(const char* cmd, uint32_t timeoutMs) {
   drainURCs();
   _modem.sendAT(cmd);
   String res;
-  _modem.waitResponse(timeoutMs, res);
+  waitResponseSafe(timeoutMs, &res, "OK", "ERROR", "+CME ERROR:");
   res.trim();
   return res;
 }
+
 
 bool LiteGSM::isWakingFromDeepSleep()
 {
@@ -351,9 +460,11 @@ bool LiteGSM::prepareForEspDeepSleep(bool disableRF, bool modemPowerCut, Hardwar
     sleep(disableRF);
   }
   // Libera a UART e o pino DTR para o estado desejado antes do deep sleep
+  // Usa hwSerial explícito ou cai automaticamente no ponteiro salvo via attachHardwareSerial()
+  HardwareSerial* targetSerial = hwSerial ? hwSerial : _hwSerial;
   _serialAT.flush();
-  if (hwSerial) {
-    hwSerial->end();
+  if (targetSerial) {
+    targetSerial->end();
   }
 
   #if defined(ESP32)
@@ -398,7 +509,10 @@ void LiteGSM::pulsePowerKey()
   safeDelay(_cfg.pwrPulseMs);
   digitalWrite(_cfg.pwrKeyPin, HIGH);
   safeDelay(_cfg.bootStabMs);
+
+  // zera flags
   _mqttServiceStarted = false;
+  _baseConfigApplied = false;
   _diag.mqttConnected = false;
 }
 
@@ -406,9 +520,11 @@ bool LiteGSM::softResetModem()
 {
   // Executa soft reset do modem via AT+CRESET (não reinicia o ESP32)
   logf("[LiteGSM] Aplicando Reset de Software (AT+CRESET)...\n");
+
   _mqttServiceStarted = false;
   _diag.mqttConnected = false;
   _isSleeping         = false;
+  _baseConfigApplied  = false;
 
   if (_cfg.dtrPin >= 0) {
     digitalWrite(_cfg.dtrPin, _cfg.dtrWakeLevel);
@@ -457,14 +573,15 @@ bool LiteGSM::applyBaseModemSettings()
     _diag.lastStatus = LiteGSMStatus::ERR_SIM_NOT_READY;
     return false;
   }
+  _baseConfigApplied = true;
   setState(LiteGSMState::NET_DISCONNECTED);
   return true;
 }
 
+
 bool LiteGSM::begin()
 {
   // funcao responsavel por iniciar o modem e sequencia de mensagens
-
   if (_cfg.pwrKeyPin >= 0) {
     pinMode(_cfg.pwrKeyPin, OUTPUT);
     digitalWrite(_cfg.pwrKeyPin, HIGH);
@@ -477,7 +594,11 @@ bool LiteGSM::begin()
     _resolvedClientId = buildDefaultClientId();
   }
 
-  _isSleeping = false;
+  _isSleeping         = false;
+  _baseConfigApplied  = false;
+  _mqttServiceStarted = false;
+  _diag.mqttConnected = false;
+
   drainURCs();
   safeDelay(_cfg.energyStabMs);
 
@@ -490,27 +611,35 @@ bool LiteGSM::begin()
     }
     safeDelay(250);
   }
-  // Se a UART não responder, tenta reiniciar o modem via PWRKEY ou soft reset
+
+  // Se a UART não responder, tenta primeiro resgate escalonado (DTR / Serial1 / CRESET)
   if (!synced) {
-    logf("[LiteGSM] UART sem resposta. Tentando recuperacao de boot...\n");
-    if (_cfg.pwrKeyPin >= 0) pulsePowerKey();
-    else                     softResetModem();
+    logf("[LiteGSM] UART sem resposta no boot. Acionando rescueUART()...\n");
+    synced = rescueUART();
+  }
+
+  // Último recurso no boot caso haja PWRKEY físico ligado
+  if (!synced && _cfg.pwrKeyPin >= 0) {
+    pulsePowerKey();
     synced = checkUART(true);
   }
-  // Se a UART ainda não responder, falha crítica
+
   if (!synced) {
     _diag.lastStatus = LiteGSMStatus::ERR_UART_NO_RESPONSE;
     logf("[LiteGSM] FALHA CRITICA: UART inacessivel.\n");
     return false;
   }
-  // Se a UART responder, aplica configurações básicas do modem
-  if (!applyBaseModemSettings()) {
+
+  // Aplica configurações básicas (evita duplicar se softResetModem dentro de rescueUART já aplicou)
+  if (!_baseConfigApplied && !applyBaseModemSettings()) {
     return false;
   }
-  // Se o clientId não foi definido, gera um clientId determinístico baseado no MAC do ESP32
+
   logf("[LiteGSM] Modem pronto | ClientID: %s\n", _resolvedClientId.c_str());
   return true;
 }
+
+
 
 bool LiteGSM::beginOrResume()
 {
@@ -542,14 +671,27 @@ bool LiteGSM::beginOrResume()
       safeDelay(_cfg.dtrWakeStabMs);
       drainURCs();
 
-      // Se a UART responder, tenta acordar o modem via DTR (AT+CSCLK=0) e verifica se o rádio está ativo
-      // Se a UART responder, tenta acordar o modem via DTR (AT+CSCLK=0) e verifica se o rádio está ativo
-      if (checkUART(true)) {
+      // Se a UART responder (direto ou via rescueUART), evita cold boot completo
+      bool uartOk = checkUART(true) || rescueUART();
+      if (uartOk) {
         sendATExpect("+CSCLK=0", "OK", 1500);     // Desativa sleep do modem
-        if (!checkRadioCFUN()) {                  // Se o rádio estiver desligado, liga o rádio (CFUN=1)
-          sendATExpect("+CFUN=1", "OK", 5000);
-          safeDelay(_cfg.cfunStabMs);
+
+        // Verifica se o modem preservou a configuração em RAM durante o Deep Sleep do ESP32
+        bool configIntact = (sendATQuery("+CMEE?", 1500).indexOf("+CMEE: 2") >= 0);
+        if (configIntact) {
+          _baseConfigApplied = true;
+          if (!checkRadioCFUN()) {
+            sendATExpect("+CFUN=1", "OK", 10000);
+            safeDelay(_cfg.cfunStabMs);
+          }
+        } else {
+          _diag.unexpectedReboots++;
+          _mqttServiceStarted = false;
+          _diag.mqttConnected = false;
+          logf("[LiteGSM] Modem reiniciou durante Deep Sleep do ESP32 -> reaplicando configuracoes.\n");
+          if (!applyBaseModemSettings()) return false;
         }
+
         g_rtcState.modemSleeping = false;
         // Valida LTE + PDP + IP (evita falso NET_READY por IP em cache apos CFUN=4)
         bool netOk = checkLteRegistration() && checkPDPContext(false) && checkIP();
@@ -558,8 +700,8 @@ bool LiteGSM::beginOrResume()
         return true;
       }
 
-      // Se a UART não responder, assume que o modem reiniciou sozinho e força boot completo
-      logf("[LiteGSM] Sem resposta apos DTR wake. Executando boot completo...\n");
+      // Se a UART não responder nem após rescueUART, executa boot completo
+      logf("[LiteGSM] Sem resposta apos DTR wake/rescue. Executando boot completo...\n");
       return begin();
     }
     // Se não for wakeup de deep sleep, inicializa o modem normalmente
@@ -578,10 +720,9 @@ bool LiteGSM::beginOrResume()
 
 bool LiteGSM::configureSafeTcpParams()
 {
-  // Configura parâmetros TCP seguros (CIPSENDMODE=1, CIPTIMEOUT, CTCPKA)
+  // Configura parâmetros TCP seguros ANTES do AT+NETOPEN (CIPSENDMODE=1, CIPTIMEOUT)
   bool okMode = sendATExpect("+CIPSENDMODE=1", "OK", 2000);
   sendATExpect("+CIPTIMEOUT=75000,15000,20000", "OK", 2000);
-  sendATExpect("+CTCPKA=1,30,3,10", "OK", 2000);
 
   // Verifica se o modo CIPSENDMODE foi aplicado corretamente
   int modeRead = -1;
@@ -589,6 +730,7 @@ bool LiteGSM::configureSafeTcpParams()
   logf("[LiteGSM] TCP Seguro -> CIPSENDMODE=%d (%s)\n", modeRead, okMode ? "OK" : "FAIL");
   return okMode;
 }
+
 
 bool LiteGSM::connectNetwork(uint32_t netTimeoutMs, bool forceReconnect)
 {
@@ -618,26 +760,66 @@ bool LiteGSM::connectNetwork(uint32_t netTimeoutMs, bool forceReconnect)
     return true;
   }
 
-  // Aguarda registro LTE (AT+CEREG=2) e GPRS/APN ativo (AT+CGATT=1)
+  // Aguarda registro LTE alimentando o Watchdog (substitui _modem.waitForNetwork)
   logf("[LiteGSM] Aguardando registro LTE...\n");
-  if (!_modem.waitForNetwork(netTimeoutMs)) {
+  bool lteOk = false;
+  uint32_t netStart = millis();
+  while ((uint32_t)(millis() - netStart) < netTimeoutMs) {
+    if (checkLteRegistration()) {
+      lteOk = true;
+      break;
+    }
+    safeDelay(1000);
+  }
+  if (!lteOk) {
     _diag.lastStatus = LiteGSMStatus::ERR_NOT_REGISTERED_LTE;
     setState(LiteGSMState::NET_DISCONNECTED);
     logf("[LiteGSM] FALHA no registro LTE.\n");
     return false;
   }
 
-  // Conecta GPRS/APN (AT+CGATT=1 + AT+CSTT + AT+CIICR)
+  // Fecha rede anterior se estiver aberta (garante CIPSENDMODE=1 aceito antes do +NETOPEN)
+  if (forceReconnect || checkNetOpen()) {
+    drainURCs();
+    _modem.sendAT("+NETCLOSE");
+    waitResponseSafe(15000UL, nullptr, "+NETCLOSE:", "ERROR", "+CME ERROR:");
+  }
+
+  // Configura APN/PDP e abre pilha TCP/IP com proteção de Watchdog (substitui _modem.gprsConnect)
   logf("[LiteGSM] Conectando APN: %s\n", _cfg.apn);
-  if (!_modem.gprsConnect(_cfg.apn, _cfg.gprsUser, _cfg.gprsPass)) {
+  char cmd[160];
+  if (_cfg.gprsUser && strlen(_cfg.gprsUser) > 0) {
+    snprintf(cmd, sizeof(cmd), "+CGAUTH=1,0,\"%s\",\"%s\"",
+             _cfg.gprsUser, _cfg.gprsPass ? _cfg.gprsPass : "");
+    sendATExpect(cmd, "OK", 2000);
+  }
+  snprintf(cmd, sizeof(cmd), "+CGDCONT=1,\"IP\",\"%s\",\"0.0.0.0\",0,0", _cfg.apn);
+  sendATExpect(cmd, "OK", 2000);
+  sendATExpect("+CIPMODE=0", "OK", 2000);
+
+  // Configura CIPSENDMODE=1 ANTES do +NETOPEN
+  configureSafeTcpParams();
+  sendATExpect("+CIPCCFG=10,0,0,0,1,0,75000", "OK", 2000);
+
+  if (!sendATExpect("+CGACT=1,1", "OK", 30000UL) && !checkPDPContext(false)) {
     _diag.lastStatus = LiteGSMStatus::ERR_PDP_INACTIVE;
     setState(LiteGSMState::NET_DISCONNECTED);
-    logf("[LiteGSM] FALHA ao conectar GPRS/APN.\n");
+    logf("[LiteGSM] FALHA ao conectar GPRS/APN (CGACT).\n");
     return false;
   }
 
-  // Configura parâmetros TCP seguros (CIPSENDMODE=1, CIPTIMEOUT, CTCPKA)
-  configureSafeTcpParams();
+  drainURCs();
+  _modem.sendAT("+NETOPEN");
+  int8_t rNet = waitResponseSafe(30000UL, nullptr, "+NETOPEN: 0", "ERROR", "+CME ERROR:");
+  if (rNet != 1 && !checkNetOpen()) {
+    _diag.lastStatus = LiteGSMStatus::ERR_NET_CLOSED;
+    setState(LiteGSMState::NET_DISCONNECTED);
+    logf("[LiteGSM] FALHA ao abrir rede (+NETOPEN).\n");
+    return false;
+  }
+
+  // TCP Keep-Alive aplicado após a abertura de rede
+  sendATExpect("+CTCPKA=1,30,3,10", "OK", 2000);
 
   // verifica se o IP foi obtido corretamente (AT+CIFSR)
   if (!checkIP()) {
@@ -657,8 +839,11 @@ bool LiteGSM::disconnectNetwork()
   // Desconecta GPRS e encerra sessão MQTT (se houver)
   mqttDisconnect(true);   // Aqui sim encerra serviço MQTT
   setState(LiteGSMState::NET_DISCONNECTED);
-  return _modem.gprsDisconnect();
+  drainURCs();
+  _modem.sendAT("+NETCLOSE");
+  return (waitResponseSafe(15000UL, nullptr, "+NETCLOSE: 0", "ERROR", "+CME ERROR:") == 1);
 }
+
 
 bool LiteGSM::sleep(bool disableRF)
 {
@@ -676,7 +861,9 @@ bool LiteGSM::sleep(bool disableRF)
 
   // Desliga o rádio (CFUN=4) se solicitado
   if (disableRF) {
-    _modem.gprsDisconnect();
+    drainURCs();
+    _modem.sendAT("+NETCLOSE");
+    waitResponseSafe(10000UL, nullptr, "+NETCLOSE:", "ERROR", "+CME ERROR:");
     safeDelay(400);
     if (!sendATExpect("+CFUN=4", "OK", 4000)) {
       logf("[LiteGSM] Aviso: CFUN=4 falhou.\n");
@@ -757,9 +944,20 @@ bool LiteGSM::wake(bool wakeRF)
   // Desativa controle DTR Sleep (CSCLK=0) para evitar que o modem volte a dormir sozinho
   sendATExpect("+CSCLK=0", "OK", 1500);
 
-  // Se o modem reiniciou sozinho durante o sleep ou ainda não foi inicializado no setup(), reconfigura base
-  if (_state == LiteGSMState::MODEM_REBOOTED || _state == LiteGSMState::UNINITIALIZED) {
-    logf("[LiteGSM] Modem sem configuracao base: reaplicando configuracoes.\n");
+  // Detecta tanto reboot anunciado (RDY) quanto reboot silencioso ocorrido durante o sleep
+  bool configLost = (sendATQuery("+CMEE?", 1500).indexOf("+CMEE: 2") < 0);
+  if (!_baseConfigApplied || _state == LiteGSMState::MODEM_REBOOTED ||
+      _state == LiteGSMState::UNINITIALIZED || configLost)
+  {
+    if (configLost && _baseConfigApplied) {
+      _diag.unexpectedReboots++;
+      _mqttServiceStarted = false;
+      _baseConfigApplied  = false;
+      _diag.mqttConnected = false;
+      logf("[LiteGSM] [WAKE] Reboot silencioso durante sleep detectado (CMEE resetado)!\n");
+    } else {
+      logf("[LiteGSM] Modem sem configuracao base: reaplicando configuracoes.\n");
+    }
     if (!applyBaseModemSettings()) return false;
   }
 
@@ -881,7 +1079,7 @@ bool LiteGSM::checkSIM(uint32_t timeoutMs)
   uint32_t start = millis();
 
   while ((uint32_t)(millis() - start) < timeoutMs) {
-    if (_modem.getSimStatus() == SIM_READY) {
+    if (sendATQuery("+CPIN?", 2000).indexOf("+CPIN: READY") >= 0) {
       _diag.simReady = true;
       return true;
     }
@@ -1106,14 +1304,19 @@ bool LiteGSM::startMqttServiceClean()
   // Se o serviço MQTT não estiver iniciado, inicia-o (ou reinicia caso esteja travado)
   drainURCs();
   _modem.sendAT("+CMQTTSTART");
-  int8_t r = _modem.waitResponse(12000UL, GF("+CMQTTSTART:"), GF("ERROR"));
+  String resp;
+  int8_t r = waitResponseSafe(12000UL, &resp, "+CMQTTSTART:", "ERROR", "+CME ERROR:");
 
   if (r == 1) {
-    String tail = _serialAT.readStringUntil('\n');
-    int err = tail.toInt();
+    int idx = resp.indexOf("+CMQTTSTART:");
+    int err = (idx >= 0) ? resp.substring(idx + 12).toInt() : -1;
     logf("[LiteGSM] CMQTTSTART (servico local): err=%d (%s)\n", err, decodeMqttError(err));
     _mqttServiceStarted = (err == 0 || err == 23);
     return _mqttServiceStarted;
+  }
+  if (r == -1 || r == 0) {
+    _mqttServiceStarted = false;
+    return false;
   }
   // Segundo manual SIMCom: ERROR ocorre se o serviço já estava iniciado
   logf("[LiteGSM] CMQTTSTART ja estava ativo.\n");
@@ -1203,12 +1406,12 @@ bool LiteGSM::mqttConnect(const char* willTopic, const char* willMsg, uint8_t wi
     snprintf(cmd, sizeof(cmd), "+CMQTTWILLTOPIC=%u,%u", MQTT_IDX, (unsigned)strlen(willTopic));
     if (sendATExpect(cmd, ">", 3000)) {
       _serialAT.write((const uint8_t*)willTopic, strlen(willTopic));
-      _modem.waitResponse(3000);
+      waitResponseSafe(3000);
     }
     snprintf(cmd, sizeof(cmd), "+CMQTTWILLMSG=%u,%u,%u", MQTT_IDX, (unsigned)strlen(willMsg), willQos);
     if (sendATExpect(cmd, ">", 3000)) {
       _serialAT.write((const uint8_t*)willMsg, strlen(willMsg));
-      _modem.waitResponse(3000);
+      waitResponseSafe(3000);
     }
   }
 
@@ -1232,12 +1435,14 @@ bool LiteGSM::mqttConnect(const char* willTopic, const char* willMsg, uint8_t wi
   // Limpa URCs pendentes antes de enviar o comando
   drainURCs();
   _modem.sendAT(cmd);
-  // Aguardando resposta do modem (30s) para +CMQTTCONNECT: ou ERROR
-  int8_t r = _modem.waitResponse(30000UL, GF("+CMQTTCONNECT:"), GF("ERROR"));
+
+  // Aguardando resposta do modem (30s) com WDT e escuta de URC ativos
+  String resp;
+  int8_t r = waitResponseSafe(30000UL, &resp, "+CMQTTCONNECT:", "ERROR", "+CME ERROR:");
   if (r == 1) {
-    String tail = _serialAT.readStringUntil('\n');
-    int comma = tail.indexOf(',');
-    int err = (comma >= 0) ? tail.substring(comma + 1).toInt() : -1;
+    int idx   = resp.indexOf("+CMQTTCONNECT:");
+    int comma = (idx >= 0) ? resp.indexOf(',', idx) : -1;
+    int err   = (comma >= 0) ? resp.substring(comma + 1).toInt() : -1;
     _diag.lastMqttErr   = err;
     _diag.mqttConnected = (err == 0);
 
@@ -1249,12 +1454,14 @@ bool LiteGSM::mqttConnect(const char* willTopic, const char* willMsg, uint8_t wi
     }
   } else {
     _diag.mqttConnected = false;
-    logf("[LiteGSM] CMQTTCONNECT timeout/ERROR (checando se modem reiniciou)...\n");
+    logf("[LiteGSM] CMQTTCONNECT falhou (r=%d).\n", r);
     drainURCs();
   }
 
   _failCount++;
-  setState(LiteGSMState::NET_READY);
+  if (_state != LiteGSMState::MODEM_REBOOTED && _state != LiteGSMState::NET_DISCONNECTED) {
+    setState(LiteGSMState::NET_READY);
+  }
   return false;
 }
 
@@ -1270,7 +1477,7 @@ bool LiteGSM::mqttDisconnect(bool stopService)
   if (isMqttReallyConnected()) {
     drainURCs();
     _modem.sendAT("+CMQTTDISC=0,10");
-    _modem.waitResponse(10000UL, GF("+CMQTTDISC:"), GF("ERROR"));
+    waitResponseSafe(10000UL, nullptr, "+CMQTTDISC:", "ERROR", "+CME ERROR:");
   }
 
   // Libera apenas o client_index 0 caso o serviço MQTT esteja iniciado (evita erro antes do 1o connect)
@@ -1282,7 +1489,7 @@ bool LiteGSM::mqttDisconnect(bool stopService)
   if (stopService && _mqttServiceStarted) {
     drainURCs();
     _modem.sendAT("+CMQTTSTOP");
-    _modem.waitResponse(5000UL, GF("+CMQTTSTOP:"), GF("ERROR"));
+    waitResponseSafe(5000UL, nullptr, "+CMQTTSTOP:", "ERROR", "+CME ERROR:");
     _mqttServiceStarted = false;
   }
 
@@ -1294,20 +1501,16 @@ bool LiteGSM::mqttDisconnect(bool stopService)
   return true;
 }
 
-bool LiteGSM::publishQoS1(const char* topic, const String& payload, bool retain) {
-  return publishQoS1(topic, payload.c_str(), payload.length(), retain);
+
+bool LiteGSM::publishQoS1(const char* topic, const String& payload, bool retain, bool skipPreFlight) {
+  return publishQoS1(topic, payload.c_str(), payload.length(), retain, skipPreFlight);
 }
 
-bool LiteGSM::publishQoS1(const char* topic, const char* payload, size_t len, bool retain)
+bool LiteGSM::publishQoS1(const char* topic, const char* payload, size_t len, bool retain, bool skipPreFlight)
 {
   // Se o modem estiver dormindo, não adianta tentar publicar MQTT
   if (_isSleeping) {
     logf("[LiteGSM] MQTT Publish bloqueado: modem em sleep.\n");
-    return false;
-  }
-  // Se não estiver conectado, não adianta tentar publicar MQTT
-  if (!isMqttReallyConnected()) {
-    logf("[LiteGSM] MQTT Publish bloqueado: nao conectado.\n");
     return false;
   }
 
@@ -1322,17 +1525,32 @@ bool LiteGSM::publishQoS1(const char* topic, const char* payload, size_t len, bo
     return false;
   }
 
-  // Executa pre-flight check para garantir que o modem está pronto para publicar
-  LiteGSMStatus st = preFlightCheck(true, false);
-  if (st != LiteGSMStatus::OK) {
-    logf("[LiteGSM] [PUB] Abortado no Pre-Flight -> %s\n", statusToString(st));
-    _failCount++;
-    return false;
+  // Na parte 1 (ou publicação única) roda Pre-Flight completo; nos fragmentos 2..N checa apenas sessão MQTT
+  if (!skipPreFlight) {
+    LiteGSMStatus st = preFlightCheck(true, false);
+    if (st != LiteGSMStatus::OK) {
+      logf("[LiteGSM] [PUB] Abortado no Pre-Flight -> %s\n", statusToString(st));
+      _failCount++;
+      return false;
+    }
+  } else {
+    drainURCs();
+    if (_state == LiteGSMState::MODEM_REBOOTED) {
+      _diag.lastStatus = LiteGSMStatus::ERR_MODEM_REBOOTED;
+      _failCount++;
+      return false;
+    }
+    if (!isMqttReallyConnected()) {
+      _diag.lastStatus = LiteGSMStatus::ERR_MQTT_NOT_CONNECTED;
+      logf("[LiteGSM] [PUB] Sessao MQTT caiu entre fragmentos.\n");
+      _failCount++;
+      return false;
+    }
   }
 
   char cmd[64];
 
-  // Envia tópico e aguarda prompt '>' para enviar o payload
+  // Envia tópico e aguarda prompt '>'
   size_t topicLen = strlen(topic);
   snprintf(cmd, sizeof(cmd), "+CMQTTTOPIC=%u,%u", MQTT_IDX, (unsigned)topicLen);
   if (!sendATExpect(cmd, ">", 3000)) {
@@ -1341,16 +1559,15 @@ bool LiteGSM::publishQoS1(const char* topic, const char* payload, size_t len, bo
     _failCount++;
     return false;
   }
-  // Marca o flag de diagnóstico para o tópico
   _diag.topicPromptOk = true;
   _serialAT.write((const uint8_t*)topic, topicLen);
-  if (_modem.waitResponse(3000) != 1) {
+  if (waitResponseSafe(3000) != 1) {
     _diag.lastStatus = LiteGSMStatus::ERR_MQTT_TOPIC_REJECTED;
     _failCount++;
     return false;
   }
 
-  // Envia payload e aguarda prompt '>' para enviar o payload
+  // Envia payload e aguarda prompt '>'
   snprintf(cmd, sizeof(cmd), "+CMQTTPAYLOAD=%u,%u", MQTT_IDX, (unsigned)len);
   if (!sendATExpect(cmd, ">", 3000)) {
     _diag.lastStatus = LiteGSMStatus::ERR_MQTT_PAYLOAD_REJECTED;
@@ -1360,7 +1577,7 @@ bool LiteGSM::publishQoS1(const char* topic, const char* payload, size_t len, bo
   }
   _diag.payloadPromptOk = true;
   _serialAT.write((const uint8_t*)payload, len);
-  if (_modem.waitResponse(5000) != 1) {
+  if (waitResponseSafe(5000) != 1) {
     _diag.lastStatus = LiteGSMStatus::ERR_MQTT_PAYLOAD_REJECTED;
     _failCount++;
     return false;
@@ -1371,25 +1588,26 @@ bool LiteGSM::publishQoS1(const char* topic, const char* payload, size_t len, bo
   snprintf(cmd, sizeof(cmd), "+CMQTTPUB=%u,1,%u,%u", MQTT_IDX, timeoutS, retain ? 1 : 0);
   logf("[LiteGSM] [PUB] Enviando %u B em QoS 1 (timeout=%us)...\n", (unsigned)len, timeoutS);
 
-  // Limpa URCs pendentes antes de enviar o comando
+  // Limpa URCs pendentes e aguarda PUBACK com proteção de WDT e URC
   drainURCs();
   _modem.sendAT(cmd);
-  int8_t r = _modem.waitResponse((uint32_t)(timeoutS + 5) * 1000UL, GF("+CMQTTPUB:"), GF("ERROR"));
+  String resp;
+  int8_t r = waitResponseSafe((uint32_t)(timeoutS + 5) * 1000UL, &resp, "+CMQTTPUB:", "ERROR", "+CME ERROR:");
 
   if (r == 1) {
-    String tail = _serialAT.readStringUntil('\n');
-    int comma = tail.indexOf(',');
-    int err = (comma >= 0) ? tail.substring(comma + 1).toInt() : -1;
+    int idx   = resp.indexOf("+CMQTTPUB:");
+    int comma = (idx >= 0) ? resp.indexOf(',', idx) : -1;
+    int err   = (comma >= 0) ? resp.substring(comma + 1).toInt() : -1;
     _diag.lastMqttErr = err;
-    // Se o erro for 0, a publicação foi bem-sucedida e podemos resetar o contador de falhas
-    logf("[LiteGSM] [PUB] CMQTTPUB: err=%d (%s) | TopicPrompt=%d PayloadPrompt=%d\n", err, decodeMqttError(err), _diag.topicPromptOk, _diag.payloadPromptOk);
+    logf("[LiteGSM] [PUB] CMQTTPUB: err=%d (%s) | TopicPrompt=%d PayloadPrompt=%d\n",
+         err, decodeMqttError(err), _diag.topicPromptOk, _diag.payloadPromptOk);
     if (err == 0) {
       _diag.lastStatus = LiteGSMStatus::OK;
       _failCount = 0;
       return true;
     }
   } else {
-    logf("[LiteGSM] [PUB] Timeout/ERROR esperando PUBACK.\n");
+    logf("[LiteGSM] [PUB] Timeout/ERROR esperando PUBACK (r=%d).\n", r);
     drainURCs();
   }
 
@@ -1406,20 +1624,13 @@ bool LiteGSM::publishSmart(const char* topic, const String& payload, size_t maxC
     return false;
   }
 
-  // Se não estiver conectado, não adianta tentar publicar MQTT
-  if (!isMqttReallyConnected()) { 
-    logf("[LiteGSM] MQTT Publish bloqueado: nao conectado.\n");
-    return false;
-  }
-
-  // Reset flags de diagnóstico para cada tentativa de publicação
   size_t limit = (maxChunkOverride > 0) ? maxChunkOverride : _cfg.maxChunkSize;
   if (limit < 128)  limit = 128;
   if (limit > 9500) limit = 9500;
 
-  // Se o payload for menor ou igual ao limite, publica normalmente
+  // Se o payload for menor ou igual ao limite, publica normalmente (com Pre-Flight completo)
   if (payload.length() <= limit) {
-    return publishQoS1(topic, payload, false);
+    return publishQoS1(topic, payload, false, false);
   }
 
   // Se o payload for maior que o limite, fragmenta em partes menores e publica cada parte
@@ -1430,7 +1641,8 @@ bool LiteGSM::publishSmart(const char* topic, const String& payload, size_t maxC
   char msgId[12];
   snprintf(msgId, sizeof(msgId), "%04X", ++_msgSeq);
 
-  logf("[LiteGSM] [SMART] Payload (%u B) > %u B. Fragmentando em %u partes (id=%s)\n", (unsigned)totalLen, (unsigned)limit, (unsigned)totalParts, msgId);
+  logf("[LiteGSM] [SMART] Payload (%u B) > %u B. Fragmentando em %u partes (id=%s)\n",
+       (unsigned)totalLen, (unsigned)limit, (unsigned)totalParts, msgId);
 
   // Envia cada parte do payload como uma mensagem MQTT separada, com informações de sequência
   for (size_t idx = 0; idx < totalParts; idx++)
@@ -1441,9 +1653,12 @@ bool LiteGSM::publishSmart(const char* topic, const String& payload, size_t maxC
     String slice = payload.substring(offset, offset + chunkLen);
     slice.replace("\\", "\\\\");
     slice.replace("\"", "\\\"");
+    slice.replace("\r", "\\r");
+    slice.replace("\n", "\\n");
+    slice.replace("\t", "\\t");
 
     String frame;
-    frame.reserve(chunkLen + 64);
+    frame.reserve(slice.length() + 64);
     frame += "{\"m\":\"";
     frame += msgId;
     frame += "\",\"i\":";
@@ -1454,15 +1669,17 @@ bool LiteGSM::publishSmart(const char* topic, const String& payload, size_t maxC
     frame += slice;
     frame += "\"}";
 
-    // Publica a parte atual do payload. Se falhar, aborta o envio do quadro.
-    if (!publishQoS1(topic, frame, false)) {
-      logf("[LiteGSM] [SMART] Falha na parte %u/%u. Abortando quadro %s.\n", (unsigned)(idx + 1), (unsigned)totalParts, msgId);
+    // Parte 1 (idx == 0) roda Pre-Flight completo; partes 2..N fazem checagem leve
+    if (!publishQoS1(topic, frame, false, (idx > 0))) {
+      logf("[LiteGSM] [SMART] Falha na parte %u/%u. Abortando quadro %s.\n",
+           (unsigned)(idx + 1), (unsigned)totalParts, msgId);
       return false;
     }
     safeDelay(80);
   }
   return true;
 }
+
 
 bool LiteGSM::sendRawTcpChecked(uint8_t mux, const uint8_t* data, size_t len, uint32_t ackTimeoutMs)
 {
@@ -1488,15 +1705,16 @@ bool LiteGSM::sendRawTcpChecked(uint8_t mux, const uint8_t* data, size_t len, ui
   _serialAT.write(data, len);
 
   // Aguarda resposta do modem para +CIPSEND: ou ERROR (com timeout configurável)
-  int8_t r = _modem.waitResponse(ackTimeoutMs, GF("+CIPSEND:"), GF("ERROR"));
+  String resp;
+  int8_t r = waitResponseSafe(ackTimeoutMs, &resp, "+CIPSEND:", "ERROR", "+CME ERROR:");
 
   if (r == 1) {
-    String tail = _serialAT.readStringUntil('\n');
-    int c1 = tail.indexOf(',');
-    int c2 = tail.indexOf(',', c1 + 1);
+    int idx = resp.indexOf("+CIPSEND:");
+    int c1  = (idx >= 0) ? resp.indexOf(',', idx) : -1;
+    int c2  = (c1 >= 0) ? resp.indexOf(',', c1 + 1) : -1;
     if (c1 >= 0 && c2 >= 0) {
-      int req = tail.substring(c1 + 1, c2).toInt();
-      int cnf = tail.substring(c2 + 1).toInt();
+      int req = resp.substring(c1 + 1, c2).toInt();
+      int cnf = resp.substring(c2 + 1).toInt();
       _diag.lastCipSendReq = req;
       _diag.lastCipSendCnf = cnf;
       if (cnf == req && req == (int)len) return true;
@@ -1517,13 +1735,24 @@ bool LiteGSM::recoverConnection()
   if (_isSleeping)  wake(false);
 
   // Se a UART estiver travada, tenta reiniciar o driver Serial1 do ESP32 ou resetar o modem
+  // checkUART(true) já tenta 1 + ATTEMPTS_SYNC_UART comandos AT -> falha confirmada aciona rescueUART na hora
   if (!checkUART(true)) {
+    _failCount++;
+    _uartFails = 0;
+    if (rescueUART()) {
+      if (!_baseConfigApplied && !applyBaseModemSettings()) return false;
+      return connectNetwork(45000UL) && mqttConnect();
+    }
+    return false;
+  }
+
+  // Garante configuração base (ATE0, CMEE=2, CNMP=38) caso tenha vindo de MODEM_REBOOTED -> RECOVERING
+  if (!_baseConfigApplied) {
+    logf("[LiteGSM] [RECOVERY] Reaplicando configuracoes base antes da rede...\n");
+    if (!applyBaseModemSettings()) {
       _failCount++;
-      if (_uartFails >= ATTEMPTS_SYNC_UART) {
-          _uartFails = 0;
-          if (rescueUART()) return connectNetwork(45000UL) && mqttConnect();
-      }
       return false;
+    }
   }
   
   // Reconexão limpa apenas da sessão MQTT (somente se LTE e PDP ainda estiverem ativos)
@@ -1569,10 +1798,13 @@ String LiteGSM::getModemTime() {
   return sendATQuery("+CCLK?", 2000);
 }
 
+
 void LiteGSM::printDiagnostics(uint8_t tcpMux)
 {
   if (!_dbg) return;
+
   _dbg->println(F("\n[LiteGSM DIAGNOSTICO]"));
+
   _dbg->printf("FSM State   : %s | Sleeping: %d | Reboots: %u\n", stateToString(_state), _isSleeping, _diag.unexpectedReboots);
   _dbg->println("CFUN        : " + sendATQuery("+CFUN?"));                                    // Radio Functionality
   _dbg->println("CPIN        : " + sendATQuery("+CPIN?"));                                    // SIM PIN Status
@@ -1584,15 +1816,22 @@ void LiteGSM::printDiagnostics(uint8_t tcpMux)
   _dbg->println("CMQTTCONNECT: " + sendATQuery("+CMQTTCONNECT?"));                            // MQTT Connection Status
   _dbg->println("CSCLK/CPSMS : " + sendATQuery("+CSCLK?") + " | " + sendATQuery("+CPSMS?"));  // Sleep Mode
   _dbg->println("CCLK (RTC)  : " + sendATQuery("+CCLK?"));
-  checkTcpAckBuffer(tcpMux, 0xFFFFFFFF);
+
+  if (checkNetOpen() && checkTcpSocketOpen(tcpMux)) {
+    checkTcpAckBuffer(tcpMux, 0xFFFFFFFF);
+    _dbg->printf("TCP AckBuf  : sent=%lu ack=%lu unacked=%lu\n",
+                 (unsigned long)_diag.tcpSentBytes,
+                 (unsigned long)_diag.tcpAckBytes,
+                 (unsigned long)_diag.tcpUnackedBytes);
+  }
+
   #if defined(ESP32)
     _dbg->printf("ESP32 Heap  : %u bytes livres\n", ESP.getFreeHeap());
   #endif
-  _dbg->printf("Ultimo Stat : %s | LastMqttErr: %d (%s)\n",
-               statusToString(_diag.lastStatus), _diag.lastMqttErr,
-               decodeMqttError(_diag.lastMqttErr));
+  _dbg->printf("Ultimo Stat : %s | LastMqttErr: %d (%s)\n", statusToString(_diag.lastStatus), _diag.lastMqttErr, decodeMqttError(_diag.lastMqttErr));
   _dbg->println(F("--\n"));
 }
+
 
 const char* LiteGSM::decodeMqttError(int err)
 {
