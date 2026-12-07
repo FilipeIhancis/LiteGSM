@@ -230,6 +230,7 @@ public:
   String  getModemTime();
   int     getSignalQuality();
   String  getLocalIP();
+  String  getTimestamp();
 
   const LiteGSMDiag& getLastDiag() const          { return _diag; }
   LiteGSMState       getState() const             { return _state; }

@@ -1908,6 +1908,35 @@ String LiteGSM::getModemTime() {
   return sendATQuery("+CCLK?", 2000);
 }
 
+String LiteGSM::getTimestamp()
+{
+  if (_isSleeping) return "";
+
+  String raw = getModemTime();
+  int q = raw.indexOf('"');
+  if (q < 0) return "";
+
+  int yy = 0, mo = 0, dd = 0, hh = 0, mi = 0, ss = 0, tz = 0;
+  char sign = '+';
+
+  int n = sscanf(raw.c_str() + q + 1, "%2d/%2d/%2d,%2d:%2d:%2d%c%2d", &yy, &mo, &dd, &hh, &mi, &ss, &sign, &tz);
+
+  // Rejeita resposta inválida ou relógio de fábrica
+  if (n < 6 || yy < 24 || yy >= 80 || mo < 1 || mo > 12 || dd < 1 || dd > 31) return "";
+
+  char buf[32];
+
+  if (n == 8 && (sign == '+' || sign == '-') && tz > 0 && tz <= 96)
+  {
+    // SIMCom A7670 reporta fuso em quartos de hora (ex.: -12 -> -03:00)
+    int tzMin = tz * 15;
+    snprintf(buf, sizeof(buf), "20%02d-%02d-%02dT%02d:%02d:%02d%c%02d:%02d", yy, mo, dd, hh, mi, ss, sign, tzMin / 60, tzMin % 60);
+  } else {
+    snprintf(buf, sizeof(buf), "20%02d-%02d-%02dT%02d:%02d:%02dZ", yy, mo, dd, hh, mi, ss);
+  }
+
+  return String(buf);
+}
 
 void LiteGSM::printDiagnostics(uint8_t tcpMux)
 {
