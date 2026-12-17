@@ -875,6 +875,11 @@ bool LiteGSM::connectNetwork(uint32_t netTimeoutMs, bool forceReconnect)
   bool lteOk = false;
   uint32_t netStart = millis();
   while ((uint32_t)(millis() - netStart) < netTimeoutMs) {
+    if (_state == LiteGSMState::MODEM_REBOOTED) {
+      logf("[LiteGSM] Modem reiniciou no registro LTE. Estabilizando e reaplicando config...\n");
+      safeDelay(_cfg.bootStabMs);
+      if (!applyBaseModemSettings()) return false;
+    }
     if (checkLteRegistration()) {
       lteOk = true;
       break;
@@ -1004,17 +1009,32 @@ bool LiteGSM::sleepKeepingNetwork(bool stopMqttService)
     logf("[LiteGSM] Modem ja esta em Sleep.\n");
     return true;
   }
+
+  drainURCs();
+  if (_state == LiteGSMState::MODEM_REBOOTED) {
+    logf("[LiteGSM] Sleep abortado: modem reiniciou.\n");
+    return false;
+  }
+
   logf("[LiteGSM] Desconectando MQTT e entrando em Sleep mantendo GPRS/LTE (stopMqttService=%d)...\n", stopMqttService);
 
   // Encerra sessão MQTT e libera o client_index 0 (fecha o socket TCP com o broker)
   mqttDisconnect(stopMqttService);
-  safeDelay(200); // Margem para o encerramento TCP (FIN/ACK) antes de suspender a UART
+  safeDelay(400); // Margem para o encerramento TCP (FIN/ACK) antes de suspender a UART
+  drainURCs();
 
-  // Ativa controle DTR Sleep mantendo RF (CFUN=1) e contexto PDP/LTE ativos
-  if (!sendATExpect("+CSCLK=1", "OK", 2000)) {
+  // Ativa controle DTR Sleep (CSCLK=1) com 1 retentativa se o modem ainda estiver finalizando TCP
+  bool csclkOk = sendATExpect("+CSCLK=1", "OK", 2000);
+  if (!csclkOk && _state != LiteGSMState::MODEM_REBOOTED) {
+    safeDelay(400);
+    drainURCs();
+    csclkOk = sendATExpect("+CSCLK=1", "OK", 2000);
+  }
+  if (!csclkOk) {
     logf("[LiteGSM] ERRO: CSCLK=1 rejeitado.\n");
     return false;
   }
+
   // Se o pino DTR estiver configurado, coloca o nível de sono e aguarda estabilização
   if (_cfg.dtrPin >= 0) {
     pinMode(_cfg.dtrPin, OUTPUT);
@@ -1042,6 +1062,14 @@ bool LiteGSM::wake(bool wakeRF)
 
   _isSleeping = false;
   drainURCs();
+
+  if (_state == LiteGSMState::MODEM_REBOOTED) {
+    uint32_t elapsed = (uint32_t)(millis() - _rebootDetectedMs);
+    if (elapsed < _cfg.bootStabMs) {
+      safeDelay(_cfg.bootStabMs - elapsed);
+    }
+    drainURCs();
+  }
 
   // Se a UART não responder, tenta resgate escalonado (ESC/Ctrl-Z, pulso SLEEP, reinicio Serial1, soft reset)
   if (!checkUART(true)) {
