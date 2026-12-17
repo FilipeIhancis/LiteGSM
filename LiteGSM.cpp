@@ -1884,6 +1884,15 @@ bool LiteGSM::recoverConnection()
     return false;
   }
 
+  // Se houve reboot recente, aguarda a janela bootStabMs antes de mandar AT+CFUN=1
+  if (_state == LiteGSMState::MODEM_REBOOTED) {
+    uint32_t elapsed = (uint32_t)(millis() - _rebootDetectedMs);
+    if (elapsed < _cfg.bootStabMs) {
+      safeDelay(_cfg.bootStabMs - elapsed);
+    }
+    drainURCs();
+  }
+
   // Garante configuração base (ATE0, CMEE=2, CNMP=38) caso tenha vindo de MODEM_REBOOTED -> RECOVERING
   if (!_baseConfigApplied) {
     logf("[LiteGSM] [RECOVERY] Reaplicando configuracoes base antes da rede...\n");
